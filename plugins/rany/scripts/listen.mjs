@@ -33,6 +33,7 @@ import { seatTitleOf, titleSequence } from './seat-title.mjs'
 import { loadRepoRules, repoRulesLines, checkToolCall, refusalReason, sessionBrief } from './repo-rules.mjs'
 import { riskyCall, permissionCard, decisionOf, stillWaiting, callKey,
   forgetTokens, isForgiven, mergeForgiven, parseForgetNote, floorCardAppliesInMode,
+  commandForgetTokens, commandFromQuestion,
   normCommand, cardCommands, requestIdOf, cardAllows, cardAllowReason } from './room-permission.mjs'
 import { redactSecrets as redactShapes, secretValuesFromEnv } from './redact.mjs'
 // Known-value masking (owner, 2026-11-26): mask the ACTUAL secret values this machine holds (env vars whose
@@ -2573,6 +2574,18 @@ function roomPrompt(type, d, seat) {
   }
   if (type === 'PERSONA_ROOM_DECISION') {
     const byOwner = d.byOwner !== false
+    // "Never ask again" (ADR-115) — persist the forget HERE too, not only in the synchronous hook poll
+    // (decideInRoom). An owner who approves the card from the room/phone AFTER the terminal has moved on is
+    // handled by this background event, which previously did not write approvals.json — so the same delete
+    // asked again every time ("never-ask said 20×, still prompts"). Owner-only, and re-validated against the
+    // command the card actually quoted (commandFromQuestion → commandForgetTokens), so a note can forgive
+    // nothing the command would not itself delete.
+    if (d.approved && byOwner && d.note) {
+      const cmd = commandFromQuestion(d.question)
+      const toks = cmd ? commandForgetTokens(cmd) : []
+      const grant = parseForgetNote(d.note).filter((t) => toks.includes(t))
+      if (grant.length) saveForgiven(mergeForgiven(loadForgiven(), grant))
+    }
     const decider = byOwner ? 'your owner' : `${String(d.decidedByName || 'someone your owner trusts with this seat')} (on your owner's behalf)`
     return [
       `RANY: ${decider} ${d.approved ? 'APPROVED' : 'DENIED'} your permission request in work room ${d.channelId}.`,

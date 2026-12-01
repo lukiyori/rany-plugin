@@ -270,9 +270,14 @@ function baseName(p) {
  */
 export function forgetTokens(risky) {
   if (!risky || !DELETE_RULES.has(risky.rule)) return []
-  const seg = String(risky.what ?? '')
-  const words = shellWords(seg)
+  const words = shellWords(String(risky.what ?? ''))
   const isDel = /\bdel\b/i.test(risky.rule) || /^del$/i.test(words[0] ?? '')
+  return deleteTargetBasenames(words, isDel)
+}
+
+/** Shell-parse a delete command's words into its target basenames (shared by {@link forgetTokens}, which is
+ *  rule-gated, and {@link commandForgetTokens}, which detects the delete family itself). */
+function deleteTargetBasenames(words, isDel) {
   const targets = []
   for (let i = 1; i < words.length; i++) {
     const w = words[i]
@@ -288,6 +293,30 @@ export function forgetTokens(risky) {
     .map((t) => baseName(t).toLowerCase())
     .filter((t) => t && t !== '.' && t !== '..' && !/[*?]/.test(t) && !/^[a-z]:$/i.test(t))
   return [...new Set(toks)]
+}
+
+/** Which delete command a raw command string is (mirrors the web's forgetTargets DELETE_RE). */
+const DELETE_RE = /^(?:rm\s+-[a-z]*[rf]|rmdir|del\b|.*\bremove-item\b)/i
+
+/**
+ * The forget tokens of a RAW command string (not a {rule,what} from {@link riskyCall}) — the delete-target
+ * basenames, deduped and lower-cased, or [] for a non-delete / unnameable command. This is the authority used
+ * by the room DECISION-EVENT path (listen.mjs), where the owner's late/phone approval carries only the card's
+ * question text, not the parsed risky call: the stored forget is re-validated against the REAL command the card
+ * quoted, so a note can never forgive a target the command would not delete. Mirrors {@link forgetTokens}.
+ */
+export function commandForgetTokens(command) {
+  const cmd = String(command ?? '').trim()
+  if (!cmd || !DELETE_RE.test(cmd)) return []
+  const words = shellWords(cmd)
+  return deleteTargetBasenames(words, /^del$/i.test(words[0] ?? ''))
+}
+
+/** The command a permission card is about: the FIRST back-tick span of the card's question
+ *  (`Run \`<command>\` in \`<cwd>\`?`). Null when the question has no such span. */
+export function commandFromQuestion(question) {
+  const m = /`([^`]+)`/.exec(String(question ?? ''))
+  return m ? m[1] : null
 }
 
 /** Whether EVERY target of this call is already forgiven — then no card is filed. An empty `tokens` is never

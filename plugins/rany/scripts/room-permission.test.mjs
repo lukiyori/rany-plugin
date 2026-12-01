@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { riskyCall, permissionCard, decisionOf, stillWaiting, callKey, RISKY,
   forgetTokens, isForgiven, mergeForgiven, forgetNote, parseForgetNote, FORGET_MARKER,
+  commandForgetTokens, commandFromQuestion,
   floorCardAppliesInMode, AUTO_PERMISSION_MODES,
   normCommand, cardCommands, requestIdOf, cardAllows } from './room-permission.mjs'
 
@@ -140,6 +141,44 @@ test('forgetTokens: no token for a risky rule that names no clear target', () =>
   assert.deepEqual(forgetTokens(riskyCall(bash('rm -rf *'))), [])   // a glob is not a nameable target
   assert.deepEqual(forgetTokens(riskyCall(bash('rm -rf .'))), [])
   assert.deepEqual(forgetTokens(null), [])
+})
+
+test('commandForgetTokens: same targets as forgetTokens, straight from a raw command (DECISION-event path)', () => {
+  assert.deepEqual(commandForgetTokens('rm -rf bin'), ['bin'])
+  assert.deepEqual(commandForgetTokens('rm -rf ./src/Foo/bin'), ['bin'])
+  assert.deepEqual(commandForgetTokens('rm -rf bin obj'), ['bin', 'obj'])
+  assert.deepEqual(commandForgetTokens('rmdir obj'), ['obj'])
+  assert.deepEqual(commandForgetTokens('Remove-Item -Recurse -Force -Path C:\\w\\bin'), ['bin'])
+  assert.deepEqual(commandForgetTokens('del /s /q bin'), ['bin'])
+})
+
+test('commandForgetTokens: [] for a non-delete or unnameable command', () => {
+  assert.deepEqual(commandForgetTokens('git reset --hard'), [])      // not a delete
+  assert.deepEqual(commandForgetTokens('npm publish'), [])
+  assert.deepEqual(commandForgetTokens('rm -rf *'), [])              // a glob is not nameable
+  assert.deepEqual(commandForgetTokens('rm -rf .'), [])
+  assert.deepEqual(commandForgetTokens(''), [])
+  assert.deepEqual(commandForgetTokens(null), [])
+})
+
+test('commandFromQuestion: the first back-tick span is the command the card quoted', () => {
+  // permissionCard writes: Run `<command>` in `<cwd>`? … — the command is the FIRST span, not the cwd.
+  assert.equal(commandFromQuestion('Run `rm -rf bin` in `/home/x/proj`? Asking because it deletes a directory tree.'), 'rm -rf bin')
+  assert.equal(commandFromQuestion('Run `rmdir obj`? Asking because it deletes a directory.'), 'rmdir obj')
+  assert.equal(commandFromQuestion('a question with no command'), null)
+  assert.equal(commandFromQuestion(null), null)
+})
+
+test('DECISION-event forget round-trips: a phone approval of `rm -rf bin` persists bin', () => {
+  // Mirrors listen.mjs PERSONA_ROOM_DECISION: derive the command from the card question, intersect the note.
+  const question = 'Run `rm -rf bin` in `/w/app`? Asking because it deletes a directory tree.'
+  const note = forgetNote(['bin'])
+  const toks = commandForgetTokens(commandFromQuestion(question))
+  const grant = parseForgetNote(note).filter((t) => toks.includes(t))
+  assert.deepEqual(grant, ['bin'])
+  // A stray note cannot forgive a target the command would not delete.
+  const strayGrant = parseForgetNote(forgetNote(['secrets'])).filter((t) => toks.includes(t))
+  assert.deepEqual(strayGrant, [])
 })
 
 test('isForgiven: only when EVERY target is already allow-listed', () => {
