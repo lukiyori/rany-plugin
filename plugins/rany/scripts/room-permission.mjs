@@ -108,8 +108,24 @@ export function permissionCard({ what, cwd, why, source = 'runtime' }) {
   // The card quotes the command the owner is deciding about — but a password / token / connection string in it
   // must never reach the room (owner, 2026-11-26, critical). The REAL command still runs on approval; only the
   // SHOWN text is scrubbed.
-  return `Run \`${redactSecrets(what)}\`${where}? Asking because ${because}. `
+  const vars = shellVariables(what)
+  const warn = vars.length
+    ? redactSecrets(`⚠️ It uses ${vars.map((v) => `\`${v}\``).join(', ')}: the card cannot show what that expands `
+      + 'to, so what it touches is not known from here — if it is empty, it may act on the folder itself. ')
+    : ''
+  return `Run \`${redactSecrets(what)}\`${where}? Asking because ${because}. ${warn}`
     + 'Approve and it runs now; deny and it does not run at all.'
+}
+
+/**
+ * The shell variables / substitutions a command reads, as written: `$S`, `${DIR}`, `$(pwd)`, a backtick
+ * span, `%TEMP%`, `$env:X`. The guard sees the command before the shell expands it, so a card quoting
+ * `rm -rf $S` cannot say what `$S` holds — an owner approved exactly that blind (2026-12-07, ROOM-57).
+ */
+export function shellVariables(cmd) {
+  const s = String(cmd ?? '')
+  const found = s.match(/\$\{[^}]+\}|\$\([^)]*\)|\$env:\w+|\$[A-Za-z_]\w*|`[^`]+`|%[A-Za-z_]\w*%/g) ?? []
+  return [...new Set(found)].slice(0, 5)
 }
 
 /** A decided card → the runtime's permission decision, or null while it is still pending.

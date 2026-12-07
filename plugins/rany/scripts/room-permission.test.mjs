@@ -3,7 +3,7 @@
 // ROOM-14: a decision a seated session needs is asked for in the ROOM, never only in its terminal.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { riskyCall, permissionCard, decisionOf, stillWaiting, callKey, RISKY,
+import { riskyCall, permissionCard, shellVariables, decisionOf, stillWaiting, callKey, RISKY,
   forgetTokens, isForgiven, mergeForgiven, forgetNote, parseForgetNote, FORGET_MARKER,
   commandForgetTokens, commandFromQuestion,
   floorCardAppliesInMode, AUTO_PERMISSION_MODES,
@@ -60,6 +60,17 @@ test('the card quotes the one segment that will run, not the whole line', () => 
   assert.match(card, /git reset --hard origin\/master/)
   assert.match(card, /E:\/Works\/Repo\/BetArts\/Repo\/Cortex/)
   assert.match(card, /moves this branch and can drop commits/)
+})
+
+// ROOM-57: a target the shell has not expanded yet cannot be shown, so the card says so.
+test('a card whose command reads a variable warns that its target is unknown', () => {
+  const hit = riskyCall(bash('S=$(mktemp -d); rm -rf $S'))
+  const card = permissionCard({ ...hit, cwd: 'E:/Database' })
+  assert.match(card, /`\$S`/)
+  assert.match(card, /cannot show what that expands/)
+  assert.deepEqual(shellVariables('rm -rf "${DIR}/x" %TEMP% $env:OUT `pwd` $(ls)'),
+    ['${DIR}', '%TEMP%', '$env:OUT', '`pwd`', '$(ls)'])
+  assert.doesNotMatch(permissionCard({ what: 'rm -rf dist', cwd: 'E:/r', why: 'deletes a directory tree' }), /⚠️/)
 })
 
 test('a rules card says the rules asked, not that the command is dangerous', () => {
