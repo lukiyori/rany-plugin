@@ -53,12 +53,15 @@ export const RISKY = [
  * explicitly opted out of per-command prompts and the built-in standard-command FLOOR card below is unwanted
  * friction on top of that choice. The owner (2026-11-26) named Claude's four modes — plan, manual (`default`),
  * accept edits (`acceptEdits`) and auto mode — and said "auto mode'da sormayacak": only in auto mode is the
- * card suppressed. "auto mode" is Claude Code's `bypassPermissions`; `acceptEdits` is a DIFFERENT mode (it
+ * card suppressed. Claude Code reports its auto mode as `auto` (the hook's permission_mode); `bypassPermissions`
+ * (--dangerously-skip-permissions) runs without asking too, so both count. The first version listed only
+ * `bypassPermissions` and so never stepped aside in real auto mode (member, 2026-12-09: "şimdi saçma sapan her şeyi
+ * soruyor"). `acceptEdits` is a DIFFERENT mode (it
  * auto-accepts edits but STILL prompts for commands), so the card is KEPT there, as in `default` and `plan`. A
  * `.rany/rany.json` deny or ask-first rule is a deliberate PER-REPO choice and is NOT governed by this — it
  * still applies in every mode.
  */
-export const AUTO_PERMISSION_MODES = ['bypassPermissions']
+export const AUTO_PERMISSION_MODES = ['auto', 'bypassPermissions']
 
 /**
  * Should the built-in floor risky card be surfaced for this Claude Code permission mode? True in the manual /

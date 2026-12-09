@@ -279,8 +279,9 @@ test('the commands a call names are cleaned; the request id is read from the too
 // floorCardAppliesInMode (owner, 2026-11-26): the standard-command FLOOR card steps aside in an auto Claude Code
 // permission mode (the runtime runs under its own guard there); it still shows in manual/plan, and when the mode
 // is unknown/absent the safe default is to keep asking.
-test('the floor card is suppressed only in auto mode (bypassPermissions), kept in the other three', () => {
-  assert.equal(floorCardAppliesInMode('bypassPermissions'), false) // owner's "auto mode" → no card
+test('the floor card is suppressed only in auto mode (auto / bypassPermissions), kept in the other three', () => {
+  assert.equal(floorCardAppliesInMode('auto'), false)              // Claude Code's auto mode → no card
+  assert.equal(floorCardAppliesInMode('bypassPermissions'), false) // skip-permissions → no card
   assert.equal(floorCardAppliesInMode('acceptEdits'), true)        // accept edits still prompts for commands → card
   assert.equal(floorCardAppliesInMode('default'), true)            // manual → card
   assert.equal(floorCardAppliesInMode('plan'), true)               // plan → card
@@ -304,5 +305,5 @@ test('the owner can override which modes count as auto', () => {
   assert.equal(floorCardAppliesInMode('bypassPermissions', null), false)
   assert.equal(floorCardAppliesInMode('bypassPermissions', undefined), false)
   // The default set is auto mode only.
-  assert.deepEqual(AUTO_PERMISSION_MODES, ['bypassPermissions'])
+  assert.deepEqual(AUTO_PERMISSION_MODES, ['auto', 'bypassPermissions'])
 })
