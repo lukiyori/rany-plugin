@@ -291,18 +291,40 @@ export function forgetTokens(risky) {
   return deleteTargetBasenames(words, isDel)
 }
 
+/** A shell redirection or control operator (`2>/dev/null`, `>out`, `2>&1`, `|`, `&`, `;`) — never a delete
+ *  target. Without this, `rm -rf x 2>/dev/null` parsed `/dev/null` as a target and offered "never ask for
+ *  null"; that bogus token then sat in every such command's set, so isForgiven (which needs EVERY token
+ *  forgiven) never matched and the card re-appeared forever (member, 2026-12-08). */
+function isRedirectOrOperator(w) {
+  return /^(?:\d*>>?|\d*<|&>|>&|[|&;])/.test(String(w ?? ''))
+}
+/** Whether a word reads an unresolved shell variable / substitution (`$VAR`, `${X}`, `$(…)`, backtick, %VAR%).
+ *  A delete target that expands at run time cannot be safely "never ask again": the card cannot know what it
+ *  becomes and it varies per run — empty even means the folder itself (ROOM-57). So a command with ANY such
+ *  target yields NO forget token (it keeps asking, by design), rather than forgiving a name whose meaning drifts. */
+function hasShellVar(w) {
+  return /\$\{[^}]*\}|\$\([^)]*\)|\$[A-Za-z_]\w*|`[^`]*`|%[A-Za-z_]\w*%/.test(String(w ?? ''))
+}
+
 /** Shell-parse a delete command's words into its target basenames (shared by {@link forgetTokens}, which is
- *  rule-gated, and {@link commandForgetTokens}, which detects the delete family itself). */
+ *  rule-gated, and {@link commandForgetTokens}, which detects the delete family itself). Returns [] when any
+ *  target is a shell variable/substitution — such a command is never auto-forgivable (see {@link hasShellVar}). */
 function deleteTargetBasenames(words, isDel) {
   const targets = []
   for (let i = 1; i < words.length; i++) {
     const w = words[i]
+    if (isRedirectOrOperator(w)) continue // 2>/dev/null, >out, | & ; — not a target
     if (/^-/.test(w)) {
       // PowerShell -Path / -LiteralPath take the NEXT word as their value; other switches take none.
-      if (/^-(?:LiteralPath|Path)$/i.test(w) && words[i + 1] && !/^[-/]/.test(words[i + 1])) targets.push(words[++i])
+      if (/^-(?:LiteralPath|Path)$/i.test(w) && words[i + 1] && !/^[-/]/.test(words[i + 1])) {
+        const next = words[++i]
+        if (hasShellVar(next)) return []
+        targets.push(next)
+      }
       continue
     }
     if (isDel && /^\/[a-z]$/i.test(w)) continue // a `del /s /q` switch, not a path
+    if (hasShellVar(w)) return [] // a variable target poisons the whole command's forgivability (ROOM-57)
     targets.push(w)
   }
   const toks = targets

@@ -143,6 +143,8 @@ test('forgetTokens: the delete target basename, for the delete family only', () 
   assert.deepEqual(forgetTokens(riskyCall(pwsh('Remove-Item -Recurse -Force .\\src\\obj'))), ['obj'])
   assert.deepEqual(forgetTokens(riskyCall(pwsh('Remove-Item -Recurse -Force -Path C:\\w\\bin'))), ['bin'])
   assert.deepEqual(forgetTokens(riskyCall(bash('del /s /q bin'))), ['bin'])
+  assert.deepEqual(forgetTokens(riskyCall(bash('rm -rf bin 2>/dev/null'))), ['bin']) // redirect is not a target
+  assert.deepEqual(forgetTokens(riskyCall(bash('rm -rf bin obj 2>&1'))), ['bin', 'obj'])
 })
 
 test('forgetTokens: no token for a risky rule that names no clear target', () => {
@@ -152,6 +154,17 @@ test('forgetTokens: no token for a risky rule that names no clear target', () =>
   assert.deepEqual(forgetTokens(riskyCall(bash('rm -rf *'))), [])   // a glob is not a nameable target
   assert.deepEqual(forgetTokens(riskyCall(bash('rm -rf .'))), [])
   assert.deepEqual(forgetTokens(null), [])
+})
+
+test('forgetTokens: a variable/redirect target is NOT forgivable — no "null", no "$vp" (member 2026-12-08)', () => {
+  const tok = (cmd) => forgetTokens(riskyCall(bash(cmd)))
+  // `2>/dev/null` must never contribute a "null" token, and a `$VP` target makes the whole command unforgivable
+  // (its value is unknown from the card — ROOM-57), so these keep asking instead of offering a bogus button.
+  assert.deepEqual(tok('rm -rf "$VP" 2>/dev/null'), [])
+  assert.deepEqual(tok('rm -rf "$PROOF" "$VP" 2>/dev/null'), [])
+  assert.deepEqual(tok('rm -rf bin "$VP"'), [])          // one variable target poisons the whole set
+  assert.deepEqual(tok('rm -rf ${DIR}/cache'), [])
+  assert.deepEqual(tok('rm -rf "$(pwd)/tmp"'), [])
 })
 
 test('commandForgetTokens: same targets as forgetTokens, straight from a raw command (DECISION-event path)', () => {
@@ -170,6 +183,8 @@ test('commandForgetTokens: [] for a non-delete or unnameable command', () => {
   assert.deepEqual(commandForgetTokens('rm -rf .'), [])
   assert.deepEqual(commandForgetTokens(''), [])
   assert.deepEqual(commandForgetTokens(null), [])
+  assert.deepEqual(commandForgetTokens('rm -rf "$VP" 2>/dev/null'), [])   // variable + redirect → nothing
+  assert.deepEqual(commandForgetTokens('rm -rf bin 2>/dev/null'), ['bin']) // redirect dropped, literal kept
 })
 
 test('commandFromQuestion: the first back-tick span is the command the card quoted', () => {

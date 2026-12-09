@@ -34,6 +34,28 @@ const readJson = (file) => {
 }
 const norm = (dir) => resolve(dir ?? '').replace(/[\\/]+$/, '').toLowerCase()
 
+// ── pure helpers (exported for the unit test) ───────────────────────────────────────────────────────
+/** The script path inside an installed `node "<path>"` command, or null. */
+export function commandTarget(cmd) {
+  if (typeof cmd !== 'string') return null
+  const m = cmd.match(/"([^"]*statusline\.mjs)"/) || cmd.match(/(\S*statusline\.mjs)/)
+  return m ? m[1] : null
+}
+/** Is this status-line command RANY's own — any version, stable copy or cached per-version script? */
+export function commandIsOurs(cmd) { return typeof cmd === 'string' && cmd.includes('statusline.mjs') }
+/** Is one of ours still runnable? A per-version cached pin dies when that plugin version is removed on
+ *  update, and a dead command renders nothing — the room line silently vanishes. */
+export function commandLive(cmd, exists) {
+  const t = commandTarget(cmd)
+  return commandIsOurs(cmd) && !!t && !!exists(t)
+}
+/** What the saved chain becomes on install: a FOREIGN command is remembered so it still renders before
+ *  RANY's segment; replacing one of ours (e.g. a stale old-version pin) keeps whatever chain was already
+ *  saved, so we never store our own command as its own chain. */
+export function nextChain(savedChain, current) {
+  return commandIsOurs(current) ? (savedChain ?? null) : (current ?? null)
+}
+
 /** The session JSON Claude Code writes to stdin. Never block on it: a person running this by hand has
  *  a terminal on stdin, and a pipe that stays open must not wedge the status bar. */
 function readStdin() {
@@ -87,34 +109,50 @@ function writeJson(file, value) {
   mkdirSync(dirname(file), { recursive: true })
   writeFileSync(file, JSON.stringify(value, null, 2))
 }
-const ownCommand = () => {
-  const here = dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
-  return `node "${join(here, 'statusline.mjs')}"`
-}
-const isOurs = (cmd) => typeof cmd === 'string' && cmd.includes('statusline.mjs')
+const selfPath = new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')
+// The version-independent home for the installed script: the per-version cached path is deleted on a
+// plugin update, so settings.json must point HERE, not into the cache.
+const stableScript = () => join(stateDir, 'statusline.mjs')
+const cachedScript = () => join(dirname(selfPath), 'statusline.mjs')
+// True only when Claude Code (or the owner) ran this file as a script — not when a test imports it.
+const invokedDirectly = !!process.argv[1] && norm(process.argv[1]) === norm(selfPath)
 
-if (process.argv.includes('--install')) {
+if (invokedDirectly && process.argv.includes('--install')) {
   const settings = (existsSync(settingsFile) && readJson(settingsFile)) || {}
   const current = settings.statusLine?.command
-  if (isOurs(current)) {
+  // Copy the shipped script to the stable path and point settings THERE, so the command outlives every
+  // plugin update. If the copy fails, fall back to the cached path — exactly the old behaviour.
+  let target = cachedScript()
+  try {
+    const stable = stableScript()
+    mkdirSync(dirname(stable), { recursive: true })
+    writeFileSync(stable, readFileSync(cachedScript()))
+    target = stable
+  } catch { /* copy failed: keep pointing at the cached script */ }
+  const want = `node "${target}"`
+  if (current === want) {
     process.stdout.write('RANY: the status line already shows your work-room seat.\n')
     process.exit(0)
   }
   const config = readJson(configFile) ?? {}
-  // Keep what was there. A second --install must not chain RANY to itself, hence the isOurs guard above.
-  config.statusLine = { ...(config.statusLine ?? {}), chain: current ?? null }
+  // Remember a FOREIGN command to chain before our segment; never store one of ours (a stale old-version
+  // pin we are repairing) as its own chain.
+  config.statusLine = { ...(config.statusLine ?? {}), chain: nextChain(config.statusLine?.chain, current) }
   writeJson(configFile, config)
-  settings.statusLine = { type: 'command', command: ownCommand() }
+  settings.statusLine = { type: 'command', command: want }
   writeJson(settingsFile, settings)
-  process.stdout.write(current
-    ? `RANY: the status line now shows your work-room seat after what was already there (${current}).\n`
-    : 'RANY: the status line now shows your work-room seat. Open a new session to see it.\n')
+  process.stdout.write(
+    commandIsOurs(current)
+      ? 'RANY: the status line was pinned to an old plugin version; repaired it (now update-proof).\n'
+      : current
+        ? `RANY: the status line now shows your work-room seat after what was already there (${current}).\n`
+        : 'RANY: the status line now shows your work-room seat. Open a new session to see it.\n')
   process.exit(0)
 }
 
-if (process.argv.includes('--uninstall')) {
+if (invokedDirectly && process.argv.includes('--uninstall')) {
   const settings = (existsSync(settingsFile) && readJson(settingsFile)) || {}
-  if (!isOurs(settings.statusLine?.command)) {
+  if (!commandIsOurs(settings.statusLine?.command)) {
     process.stdout.write('RANY: the status line is not RANY\'s; nothing changed.\n')
     process.exit(0)
   }
@@ -127,14 +165,16 @@ if (process.argv.includes('--uninstall')) {
 }
 
 // ── the render ────────────────────────────────────────────────────────────────────────────────────
-const stdin = readStdin()
-let session = null
-try { session = JSON.parse(stdin) } catch { /* not JSON: render what we can */ }
-const sessionId = typeof session?.session_id === 'string' ? session.session_id : ''
-const cwd = session?.workspace?.current_dir || session?.cwd || process.cwd()
+if (invokedDirectly) {
+  const stdin = readStdin()
+  let session = null
+  try { session = JSON.parse(stdin) } catch { /* not JSON: render what we can */ }
+  const sessionId = typeof session?.session_id === 'string' ? session.session_id : ''
+  const cwd = session?.workspace?.current_dir || session?.cwd || process.cwd()
 
-const before = chained(stdin)
-const seat = seatFor(sessionId, cwd)
-const ours = seat ? `\u001b[36m⬢ ${roomLabel(seat)} · ${seat.room?.name ?? 'seat'}\u001b[0m` : ''
-const line = [before, ours].filter(Boolean).join('  ')
-if (line) process.stdout.write(line + '\n')
+  const before = chained(stdin)
+  const seat = seatFor(sessionId, cwd)
+  const ours = seat ? `\u001b[36m⬢ ${roomLabel(seat)} · ${seat.room?.name ?? 'seat'}\u001b[0m` : ''
+  const line = [before, ours].filter(Boolean).join('  ')
+  if (line) process.stdout.write(line + '\n')
+}

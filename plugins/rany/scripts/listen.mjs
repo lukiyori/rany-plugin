@@ -43,6 +43,8 @@ const ENV_SECRETS = secretValuesFromEnv(process.env)
 const redactSecrets = (t) => redactShapes(t, { values: ENV_SECRETS })
 import { redact, describeTranscript } from './session-archive.mjs'
 import { knowledgeEntry, knowledgeBlock } from './seat-knowledge.mjs'
+import { commandIsOurs, commandTarget } from './statusline.mjs'
+import { transcriptModel } from './seat-model.mjs'
 import { gzipSync } from 'node:zlib'
 
 const WAKE = 2   // exit code asyncRewake watches for
@@ -173,6 +175,15 @@ function feedScreen(transcript = null, sid = sessionId) {
     if (cur !== body) { mkdirSync(feeds, { recursive: true }); writeFileSync(file, body) }
     ensureScreenFeeder()
   } catch { /* the Screen is a nicety */ }
+}
+
+/** Tell the room which model a seat runs on (db/0575), once per change: the last value sent is kept per seat in
+ *  the state dir, and written only after the server took it, so a failed send is retried on the next call. */
+async function reportSeatModel(agentId, model) {
+  const file = join(stateDir, `model-${agentId}`)
+  try { if (readFileSync(file, 'utf8') === model) return } catch { /* never sent */ }
+  const res = await postJson(`/personas/@self/rooms/${agentId}/model`, { model }, 3000)
+  if (res?.ok) try { mkdirSync(stateDir, { recursive: true }); writeFileSync(file, model) } catch { /* resend */ }
 }
 
 /** Where Claude Code writes this session's transcript: <config>/projects/<dir with every non-alphanumeric
@@ -1599,13 +1610,35 @@ if (bindAt !== -1) {
 }
 
 /** Does Claude Code's status line already show the seat (scripts/statusline.mjs)? Asked only to decide
- *  whether a join is worth mentioning it — never to change anything. */
+ *  whether a join is worth mentioning it — never to change anything. A command still pointing at a deleted
+ *  per-version plugin path counts as NOT wired, so an update that orphaned it brings the mention back. */
 function statusLineWired() {
   try {
     const dir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
     const cmd = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8'))?.statusLine?.command
-    return typeof cmd === 'string' && cmd.includes('statusline.mjs')
+    const target = commandTarget(cmd)
+    return commandIsOurs(cmd) && !!target && existsSync(target)
   } catch { return false }
+}
+
+/** Keep the status line surviving plugin updates. Once the owner has it wired to the version-independent
+ *  stable copy (~/.rany-plugin/statusline.mjs, written by `--install`), mirror the shipped script's bytes
+ *  there when they change — so a plugin update ships new status-line logic without another --install, and
+ *  without ever writing the shared settings.json from this concurrent wake path. Never enables the status
+ *  line unasked, and never repoints a per-version pin (that stays the owner's one-time `/rany-status`). */
+function ensureStatusLine() {
+  try {
+    const dir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
+    const cmd = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8'))?.statusLine?.command
+    const stable = join(homedir(), '.rany-plugin', 'statusline.mjs')
+    if (cmd !== `node "${stable}"`) return // only maintain the copy once the owner is on the stable path
+    const src = join(dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), 'statusline.mjs')
+    if (!existsSync(src)) return
+    const next = readFileSync(src)
+    let cur = null
+    try { cur = readFileSync(stable) } catch { /* first time */ }
+    if (!cur || !cur.equals(next)) { mkdirSync(dirname(stable), { recursive: true }); writeFileSync(stable, next) }
+  } catch { /* the status line is a nicety */ }
 }
 
 /** What a hook pipes on stdin (`prompt`, `session_id`, `cwd`, …), read with a deadline — a hand-run
@@ -1994,7 +2027,12 @@ if (process.argv.includes('--beat')) {
     // A commit is also a BREADCRUMB in the room log (ADR-061): the room's history shows what was committed
     // where, without the agent having to remember to say so. A repeated sha is refused server-side.
     const crumb = commitCrumb(hook)
+    // The model this session runs on (db/0575), for the seat's card: sent when it differs from what this
+    // machine last told the room for the seat — a /model switch shows after the next tool call.
+    const transcript = typeof hook.transcript_path === 'string' ? hook.transcript_path : transcriptPathOf()
+    const model = transcript ? transcriptModel(transcript) : null
     await Promise.all(seats.flatMap((id) => [
+      model ? reportSeatModel(id, model) : null,
       line ? postJson(`/personas/@self/rooms/${id}/activity`, { lines: [{ kind: 'tool', text: line }] }, 4000) : null,
       crumb ? postJson(`/personas/@self/rooms/${id}/log`, crumb, 4000) : null,
     ]))
@@ -2207,6 +2245,8 @@ prepareTerm()
 handoffHeldSeat()
 // …and a session with no launcher around it gets its Screen from its transcript instead.
 feedScreen()
+// Keep the status-line stable copy current across plugin updates (per-user file only; see ensureStatusLine).
+ensureStatusLine()
 
 // `rany-restore` keeps a stable copy of itself and a `rany-restore` command in ~/.rany-plugin, so it can
 // be typed in a plain terminal after a reboot — before any agent is running. Silent, best effort.

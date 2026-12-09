@@ -1584,8 +1584,14 @@ async function pumpTail(agentId, t) {
         try { row = JSON.parse(l) } catch { continue }
         const s = redactSecrets(screenLine(row))
         if (s) out.push(s)
+        // The model the thread runs on (db/0575), for the seat's card: every turn's context names it.
+        if (row.type === 'turn_context' && typeof row.payload?.model === 'string' && row.payload.model) t.model = row.payload.model.slice(0, 80)
         const crumb = Date.parse(row.timestamp ?? '') >= t.since ? commitCrumbOf(row) : null
         if (crumb) await postJson(`/personas/@self/rooms/${agentId}/log`, crumb, 4000)
+      }
+      if (t.model && t.model !== t.sentModel) {
+        const res = await postJson(`/personas/@self/rooms/${agentId}/model`, { model: t.model }, 3000)
+        if (res?.ok) t.sentModel = t.model
       }
       if (out.length) {
         const chunks = []

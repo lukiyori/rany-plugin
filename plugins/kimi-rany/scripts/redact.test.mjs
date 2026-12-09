@@ -53,6 +53,7 @@ test('CLI flags (incl. nuget/PowerShell/dashed-prefix) mask their argument', () 
     ['wget --http-password hunter2 http://x', 'hunter2'],
     ['tool --token=ghYMX_abc123 run', 'ghYMX_abc123'],
     ['nuget setApiKey MY-SECRET-KEY -Source feed', 'MY-SECRET-KEY'],
+    ['nuget push pkg.nupkg -p MyNugetPwd -s feed', 'MyNugetPwd'],
     ['sshpass -p MyRootPass ssh root@host', 'MyRootPass'],
   ]) {
     const out = r(cmd)

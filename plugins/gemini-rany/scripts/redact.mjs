@@ -61,8 +61,10 @@ function rules() {
       to: (_m, q, key, sep) => `${q}${key}${q}${sep}${REDACTED}` },
     // --password X / --api-key=X / -Password X / --http-password X / -ApiKey X (sensitive stem anywhere in a flag)
     { re: new RegExp(`(--?[\\w-]*${SENS})([=\\s]+)${VAL}`, 'gi'), to: (_m, flag, sep) => `${flag}${sep}${REDACTED}` },
-    // Tools whose short flag is unmistakably a secret (safe to mask where a global -k/-p would not be)
-    { re: /\b(nuget\b[^\n]*?\s-k[=\s]+)(\S+)/gi, to: (_m, pre) => `${pre}${REDACTED}` },
+    // Tools whose short flag is unmistakably a secret (safe to mask where a global -k/-p would not be).
+    // nuget: both -k (ApiKey) and -p (Password) carry a secret — masking them inside a `nuget …` command is
+    // safe where a global -p would break `ssh -p 22` / `git log -p`.
+    { re: /\b(nuget\b[^\n]*?\s-[kp][=\s]+)(\S+)/gi, to: (_m, pre) => `${pre}${REDACTED}` },
     { re: /\b(sshpass\s+-p[=\s]*)(\S+)/gi, to: (_m, pre) => `${pre}${REDACTED}` },
     // nuget / cli positional: setapikey SECRET
     { re: /\b(set-?api-?key\s+)(\S+)/gi, to: (_m, p1) => `${p1}${REDACTED}` },
