@@ -223,15 +223,30 @@ export function requestIdOf(response) {
   return null
 }
 
+/** How long after the owner's approval it may still first REACH the seat and open its window (db/0580): the
+ *  server keeps an undelivered decision for a day, and nothing older ever counts. */
+export const LATE_DELIVERY_MAX_MS = 24 * 3600_000
+
+/** When a card's approval window opens: when the seat first HAD the decision (`deliveredAt`, db/0580) — an
+ *  approval that landed while the agent was mid-turn or closed is not already spent when it hears of it — but
+ *  never later than a day after it was given, and never before it was given. Falls back to `decidedAt`. */
+export function approvalStart(card) {
+  const decided = Date.parse(card?.decidedAt ?? '')
+  if (!Number.isFinite(decided)) return NaN
+  const delivered = Date.parse(card?.deliveredAt ?? '')
+  if (!Number.isFinite(delivered) || delivered < decided || delivered - decided > LATE_DELIVERY_MAX_MS) return decided
+  return delivered
+}
+
 /**
  * Whether the server's view of a card lets THIS call run now. `card` is GET …/permission/{id}: { state,
- * question, decidedAt, byPerson }. All of: approved, by a person (a seat on `auto` approves its own cards —
- * that must never get past the terminal's check), inside the window, and the card's own text names the
- * exact command (so the approval is for what the owner READ, not what a local file claims).
+ * question, decidedAt, deliveredAt, byPerson }. All of: approved, by a person (a seat on `auto` approves its
+ * own cards — that must never get past the terminal's check), inside the window (approvalStart), and the card's
+ * own text names the exact command (so the approval is for what the owner READ, not what a local file claims).
  */
 export function cardAllows(card, command, { now = Date.now(), windowMs = 15 * 60_000 } = {}) {
   if (!card || card.state !== 'approved' || card.byPerson !== true) return false
-  const at = Date.parse(card.decidedAt ?? '')
+  const at = approvalStart(card)
   if (!Number.isFinite(at) || now - at > windowMs || now < at - 60_000) return false
   const cmd = normCommand(command)
   if (!cmd) return false

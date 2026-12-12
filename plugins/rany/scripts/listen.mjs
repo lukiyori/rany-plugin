@@ -1196,6 +1196,7 @@ async function decideInRoom(seat, { what, why, source, cwd, windowMinutes = 15, 
     const decided = decisionOf(parked, { what })
     if (decided) {
       rememberDecision(key, String(parked.state), parked.decisionNote)
+      await markDelivered(seat.agentId, [was.requestId]) // the guard had it: no inbox wake for it later (db/0580)
       if (parked.state === 'approved') { noteApproval(seat.agentId); persistForgive(parked.decisionNote) }
       return decided
     }
@@ -1218,6 +1219,7 @@ async function decideInRoom(seat, { what, why, source, cwd, windowMinutes = 15, 
     const decided = decisionOf(card, { what })
     if (decided) {
       rememberDecision(key, String(card.state), card.decisionNote)
+      await markDelivered(seat.agentId, [requestId]) // the guard had it: no inbox wake for it later (db/0580)
       // The rules promise a window after an approval (ADR-099) — the listener normally opens it on the
       // room's decision event, but it is not running while this session is mid-turn.
       if (card.state === 'approved') { noteApproval(seat.agentId); persistForgive(card.decisionNote) }
@@ -2315,15 +2317,41 @@ let socket = null
 // session is mid-turn, what reached a seat meanwhile is kept by the server and pulled back here when the
 // listener starts again (the turn ended) — the same prompt it would have had live.
 const takenNow = []   // { agentId, messageId } the wake about to happen carries
+/** Card decisions (approvals, answers) the wake about to happen carries: { agentId, requestId } (db/0580). */
+const deliveredNow = []
+/** The seat's runtime HAS these decisions now — the server stops holding them for the inbox, and the approval
+ *  window (cardAllows) counts from this first stamp. */
+function markDelivered(agentId, requestIds, timeoutMs = 2500) {
+  const ids = requestIds.filter(Boolean).map(String)
+  if (!ids.length) return Promise.resolve(null)
+  return postJson(`/personas/@self/rooms/${agentId}/delivered`, { requestIds: ids }, timeoutMs)
+}
 function sendReceipts(agentId, messageIds, state, timeoutMs = 2500) {
   const ids = messageIds.filter(Boolean).map(String)
   if (!ids.length) return Promise.resolve(null)
   return postJson(`/personas/@self/rooms/${agentId}/receipts`, { messageIds: ids, state }, timeoutMs)
 }
+/** A decision pulled from the inbox (db/0580) carries `decidedAt`; a live one does not. Say it came late, so
+ *  the agent re-checks what it asked about (a pull, the room's newer messages) before it acts on an old yes. */
+function lateLines(d) {
+  const at = Date.parse(d?.decidedAt ?? '')
+  if (!Number.isFinite(at)) return []
+  const mins = Math.max(0, Math.round((Date.now() - at) / 60_000))
+  return [
+    `  Decided ${mins} min ago (${new Date(at).toISOString()}) — it reached you only now: you were mid-turn or`,
+    `  your window was closed. An approval's window starts NOW, not when it was given. Re-check that what you`,
+    `  asked about still stands (pull, read the room's newer messages) before you act on it.`,
+  ]
+}
 async function flushTaken() {
   const bySeat = new Map()
   for (const t of takenNow.splice(0)) bySeat.set(t.agentId, [...(bySeat.get(t.agentId) ?? []), t.messageId])
-  await Promise.all([...bySeat].map(([agentId, ids]) => sendReceipts(agentId, ids, 'taken')))
+  const cards = new Map()
+  for (const t of deliveredNow.splice(0)) cards.set(t.agentId, [...(cards.get(t.agentId) ?? []), t.requestId])
+  await Promise.all([
+    ...[...bySeat].map(([agentId, ids]) => sendReceipts(agentId, ids, 'taken')),
+    ...[...cards].map(([agentId, ids]) => markDelivered(agentId, ids)),
+  ])
 }
 /** At most this many held messages wake a session at once; the rest come with the next turn's end. */
 const INBOX_WAKE_MAX = 6
@@ -2335,6 +2363,17 @@ async function drainInbox() {
   const prompts = []
   for (const agentId of seats) {
     const res = await postJson(`/personas/@self/rooms/${agentId}/inbox`, {}, 4000)
+    // Decisions first (db/0580): an approval or an answer that landed while this session was mid-turn or
+    // closed. Each one the wake carries is stamped delivered (flushTaken), and its approval window starts then.
+    const owed = Array.isArray(res?.body?.requests) ? res.body.requests : []
+    for (const r of owed) {
+      if (prompts.length >= INBOX_WAKE_MAX) break
+      const type = r?.type === 'PERSONA_ROOM_ANSWER' ? 'PERSONA_ROOM_ANSWER' : 'PERSONA_ROOM_DECISION'
+      const d = { ...(r?.payload ?? {}), forSeat: agentId }
+      if (!d.requestId) d.requestId = r?.requestId
+      const text = await classify(type, d)
+      if (text) prompts.push(text)
+    }
     const held = Array.isArray(res?.body?.messages) ? res.body.messages : []
     for (const m of held) {
       if (prompts.length >= INBOX_WAKE_MAX) break
@@ -2349,8 +2388,8 @@ async function drainInbox() {
   logRoute('LISTENER', { pid: process.pid, held: prompts.length }, 'inbox: waking with messages held while busy')
   await flushTaken()
   done(WAKE, [
-    `RANY: ${prompts.length === 1 ? 'this room message' : `these ${prompts.length} room messages`} reached you while you`,
-    `were busy (the room kept ${prompts.length === 1 ? 'it' : 'them'} for you; oldest first):`,
+    `RANY: ${prompts.length === 1 ? 'this' : `these ${prompts.length}`} reached you while you were busy or away`,
+    `(the room kept ${prompts.length === 1 ? 'it' : 'them'} for you; decisions on your cards first, then messages, oldest first):`,
     ``,
     prompts.join('\n\n────────\n\n'),
   ].join('\n'))
@@ -2602,6 +2641,7 @@ function roomPrompt(type, d, seat) {
       `RANY: ${answerer} ANSWERED your question in work room ${d.channelId}.`,
       `  You asked: ${String(d.question ?? '')}`,
       `  Answer: ${String(d.answer ?? '')}`,
+      ...lateLines(d),
       ``,
       who,
       `Carry on with that answer. If it changes your part of the job, say so in ONE room line.`,
@@ -2631,6 +2671,7 @@ function roomPrompt(type, d, seat) {
       `RANY: ${decider} ${d.approved ? 'APPROVED' : 'DENIED'} your permission request in work room ${d.channelId}.`,
       `  You asked: ${String(d.question ?? '')}`,
       ...(d.note ? [`  Their note: ${d.note}`] : []),
+      ...lateLines(d),
       ``,
       who,
       d.approved ? `Go ahead with exactly what was approved — nothing broader.`
@@ -2926,6 +2967,8 @@ async function classify(type, d) {
     // The chat shows the message as being worked on once the session is woken with it (ADR-110).
     if (type === 'PERSONA_ROOM_MESSAGE' && d.messageId) takenNow.push({ agentId: String(seat.agentId), messageId: String(d.messageId) })
     if (type === 'PERSONA_ROOM_DECISION' && d.approved) noteApproval(seat.agentId)
+    if ((type === 'PERSONA_ROOM_DECISION' || type === 'PERSONA_ROOM_ANSWER') && d.requestId)
+      deliveredNow.push({ agentId: String(seat.agentId), requestId: String(d.requestId) })
     // The seat's identity (ADR-055): fetched again when the room says it changed, else when the copy is old.
     await ensureSeatIdentity(seat.agentId,
       type === 'PERSONA_ROOM_UPDATED' && (d.change === 'identity_set' || d.change === 'style_set' || d.change === 'approval_set'

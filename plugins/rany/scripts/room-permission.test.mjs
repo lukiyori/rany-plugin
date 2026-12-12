@@ -7,7 +7,7 @@ import { riskyCall, permissionCard, shellVariables, decisionOf, stillWaiting, ca
   forgetTokens, isForgiven, mergeForgiven, forgetNote, parseForgetNote, FORGET_MARKER,
   commandForgetTokens, commandFromQuestion,
   floorCardAppliesInMode, AUTO_PERMISSION_MODES,
-  normCommand, cardCommands, requestIdOf, cardAllows } from './room-permission.mjs'
+  normCommand, cardCommands, requestIdOf, cardAllows, approvalStart } from './room-permission.mjs'
 
 const bash = (command) => ({ tool_name: 'Bash', tool_input: { command } })
 const pwsh = (command) => ({ tool_name: 'PowerShell', tool_input: { command } })
@@ -262,6 +262,22 @@ test('only a person\'s approval, only approved, only inside the window', () => {
   assert.equal(cardAllows(card({ decidedAt: '2026-11-23T19:20:00Z' }), 'npm run build', { now }), false)
   assert.equal(cardAllows(card({ decidedAt: null }), 'npm run build', { now }), false)
   assert.equal(cardAllows(null, 'npm run build', { now }), false)
+})
+
+// ROOM-30 (db/0580): an approval that reached the seat late — it was mid-turn, or its window was closed — opens
+// its window when it ARRIVED, not when it was given; but never more than a day after it was given.
+test('a late-delivered approval opens its window on delivery, within a day', () => {
+  const late = card({ decidedAt: '2026-11-23T09:00:00Z', deliveredAt: '2026-11-23T19:30:00Z' })
+  assert.equal(cardAllows(late, 'npm run build', { now }), true)
+  assert.equal(cardAllows(late, 'npm run build', { now: Date.parse('2026-11-23T19:46:00Z') }), false)
+  // Not yet delivered: the old rule — the decision time.
+  assert.equal(cardAllows(card({ decidedAt: '2026-11-23T09:00:00Z' }), 'npm run build', { now }), false)
+  // A delivery stamp more than a day after the decision opens nothing.
+  const stale = card({ decidedAt: '2026-11-22T09:00:00Z', deliveredAt: '2026-11-23T19:30:00Z' })
+  assert.equal(cardAllows(stale, 'npm run build', { now }), false)
+  // A stamp before the decision is nonsense: the decision time counts.
+  assert.equal(approvalStart(card({ deliveredAt: '2026-11-23T19:00:00Z' })), Date.parse('2026-11-23T19:35:00Z'))
+  assert.equal(approvalStart(card({ deliveredAt: 'not a date' })), Date.parse('2026-11-23T19:35:00Z'))
 })
 
 test('the commands a call names are cleaned; the request id is read from the tool response', () => {
