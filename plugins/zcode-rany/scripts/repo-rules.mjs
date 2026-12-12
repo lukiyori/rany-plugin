@@ -211,11 +211,30 @@ const matchPath = (globs, rel) => (rel == null ? null : globs.find((g) => globTo
 /** The simple commands in a shell line: split on ; && || | newlines and parens, env assignments and a
  *  leading sudo/command/exec dropped, whitespace folded. Good enough to tell `git mv` from `git status`;
  *  not a shell parser. */
-export function commandSegments(cmd) {
-  return String(cmd ?? '').split(/;|&&|\|\||\||\r?\n|\(|\)|`|\$\(/)
-    .map((s) => s.trim().replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/, '').replace(/^(?:sudo|command|exec|&)\s+/i, '')
-      .replace(/\s+/g, ' ').trim())
-    .filter(Boolean)
+export function commandSegments(cmd, depth = 0) {
+  const out = []
+  for (const raw of String(cmd ?? '').split(/;|&&|\|\||\||\r?\n|\(|\)|`|\$\(/)) {
+    // Wrappers that run the rest of the line unchanged (security audit 2026-12): `env FOO=1 git push`,
+    // `sudo -u x git push`, `nohup`, `time`, `xargs` — the rule must see the command they run.
+    let s = raw.trim()
+    for (let prev = null; prev !== s;) {
+      prev = s
+      s = s.replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/, '')
+        .replace(/^(?:sudo(?:\s+-\S+(?:\s+[^-\s]\S*)?)*|command|exec|env(?:\s+-\S+)*|nohup|time|nice(?:\s+-n\s*\S+)?|xargs(?:\s+-\S+)*|&)\s+/i, '')
+    }
+    // git's global options sit between `git` and the verb: `git -C . push`, `git -c k=v push`.
+    s = s.replace(/^((?:\S*[\\/])?git(?:\.exe)?)((?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+|--no-pager|-P|--bare|--no-replace-objects))+)(?=\s|$)/i, '$1')
+    // A quote left over from splitting inside a quoted shell line (`sh -c 'a && git push'`).
+    s = s.replace(/\s+/g, ' ').trim().replace(/^['"]+|['"]+$/g, '').trim()
+    if (!s) continue
+    out.push(s)
+    // A shell handed a whole command line: `bash -c 'git push'`, `sh -lc "…"`, `pwsh -Command …`, `cmd /c …`.
+    // Its inner line is checked as well (a few levels deep), so wrapping a command does not hide it.
+    const inner = depth < 3 && s.match(/^(?:\S*[\\/])?(?:bash|sh|zsh|dash|ksh|pwsh|powershell)(?:\.exe)?(?:\s+-[A-Za-z]+)*?\s+-(?:[a-z]*c|Command|EncodedCommand)\s+(.+)$/i)
+      || (depth < 3 && s.match(/^(?:\S*[\\/])?cmd(?:\.exe)?\s+\/[ck]\s+(.+)$/i))
+    if (inner) out.push(...commandSegments(inner[1].trim().replace(/^(['"])([\s\S]*)\1$/, '$2'), depth + 1))
+  }
+  return out
 }
 
 /** A rule like "git push", "git push --force*", "rm -r*" matches a segment that STARTS with it (word-wise,

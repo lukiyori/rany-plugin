@@ -85,6 +85,17 @@ test('an approval never opens a deny rule', () => {
   assert.equal(checkToolCall(r, bash('psql -c "DROP TABLE x"', root), { approvedAt: now, now }).kind, 'deny')
 })
 
+test('wrappers and git global options do not hide a guarded command', () => {
+  for (const c of ['git -C . push origin HEAD', 'env FOO=1 git push', 'sudo -u bot git push', 'nohup git push',
+    'git -c core.x=1 --no-pager push', 'bash -c "git push origin x"', "sh -lc 'cd x && git push'",
+    'pwsh -Command git push', 'cmd /c git push'])
+    assert.ok(commandMatches('git push', c), c)
+  assert.ok(commandMatches('git mv', 'git -C repo mv a b'))
+  assert.ok(!commandMatches('git push', 'echo git push'))
+  assert.ok(!commandMatches('git push', 'bash -c "echo hi"'))
+  assert.ok(!commandMatches('git push', 'git status'))
+})
+
 test('command rules match whole words at the start of a simple command', () => {
   assert.ok(commandMatches('git push', 'cd web; git push'))
   assert.ok(commandMatches('git push', 'FOO=1 /usr/bin/git push origin'))
