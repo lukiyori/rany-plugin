@@ -71,6 +71,28 @@ function rules() {
   ]
 }
 
+// Database CLIs, whose SHORT flags carry the whole connection: sqlcmd/osql/bcp -S server -d db -U user -P password,
+// mysql -h host -u user and an attached -pPASS (a bare `-p` prompts and the next word is the database), psql /
+// pg_dump / pg_restore -h host -U user -d db, Invoke-Sqlcmd -ServerInstance / -Database / -Username. Host,
+// database and user are masked along with the password (room member, 2026-12-18: a card showed
+// `sqlcmd -S … -d … -U … -P "…"` in full): they name a production server on a card other people read. Scoped to
+// the one command — from the tool's name to a newline or an unquoted ; | & — so `-S`/`-d`/`-h`/`-U` anywhere else
+// (`git log -S`, `ssh -h`) is untouched. Flags are case-sensitive, as these tools read them (sqlcmd -D is a DSN).
+const Q_VAL = `("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s"']+)`
+const SEGMENT = `(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\n;|&"'])*`
+const DB_CLIS = [
+  { tool: /sqlcmd|osql|bcp/, flags: [new RegExp(`(\\s-)([SdUP])(\\s*)${Q_VAL}`, 'g')] },
+  { tool: /mysql|mariadb|mysqldump|mysqladmin/, flags: [new RegExp(`(\\s-)([hu])(\\s*)${Q_VAL}`, 'g'), new RegExp(`(\\s-)(p)()${Q_VAL}`, 'g')] },
+  { tool: /psql|pg_dump|pg_dumpall|pg_restore/, flags: [new RegExp(`(\\s-)([hUd])(\\s*)${Q_VAL}`, 'g')] },
+  { tool: /invoke-sqlcmd/, flags: [new RegExp(`(\\s-)(ServerInstance|Database|Username|HostName)(\\s+)${Q_VAL}`, 'gi')] },
+].map(({ tool, flags }) => ({ re: new RegExp(`(?<![\\w-])(?:${tool.source})(?:\\.exe)?(?![\\w-])${SEGMENT}`, 'gi'), flags }))
+
+function redactDbClis(s) {
+  for (const { re, flags } of DB_CLIS)
+    s = s.replace(re, (cmd) => flags.reduce((c, f) => c.replace(f, (_m, dash, flag, sep) => `${dash}${flag}${sep}${REDACTED}`), cmd))
+  return s
+}
+
 /**
  * KNOWN-VALUE masking — the one layer that does not depend on recognising a token's shape. Collect the VALUES
  * of environment variables whose NAME looks sensitive (password / secret / token / key / …) and mask those
@@ -103,6 +125,7 @@ export function redactSecrets(text, opts) {
   let s = text
   for (const re of SHAPES) s = s.replace(re, REDACTED)
   for (const { re, to } of rules()) s = s.replace(re, to)
+  s = redactDbClis(s)
   const values = opts && Array.isArray(opts.values) ? opts.values : null
   if (values) for (const v of values) if (typeof v === 'string' && v.length > 0 && s.includes(v)) s = s.split(v).join(REDACTED)
   return s

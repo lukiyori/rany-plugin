@@ -113,7 +113,7 @@ test('ordinary command text is NOT mangled (shas, ambiguous flags, paths, prose)
     'rg "password" src/ && echo done',
     'npm run build && node test/test-manifest.mjs',
     'git commit -m "fix: parser, see token handling"',
-    'psql -h db -p 5432 -U reader',
+    'psql -p 5432 -c "select 1"', // -h/-U/-d of a DB CLI ARE masked now (DB-CLI test below); its port is not
     'scp file.txt user@host:/path',
   ]) {
     assert.equal(r(safe), safe, `mangled: ${safe}`)
@@ -183,4 +183,35 @@ test('known-value masking is idempotent and leaves ordinary text alone', () => {
   assert.equal(r('nothing to hide here', { values: vals }), 'nothing to hide here')
   // empty/garbage value lists never throw or over-mask
   assert.equal(r('plain text', { values: ['', null, undefined] }), 'plain text')
+})
+
+// ── Database CLIs: their SHORT flags carry the connection (room member, 2026-12-18: a card showed
+// `sqlcmd -S … -d … -U … -P "…"` in full). Host, database and user are masked with the password. ──
+
+test('sqlcmd / bcp / mysql / psql / Invoke-Sqlcmd connection flags are all masked', () => {
+  for (const [cmd, leaks] of [
+    ['cd C:/tmp/s && sqlcmd -S 10.9.8.7,1433 -d TtgProdDb -U ttg_reader -P "Pa;ss w0rd!" -I -b -y 0 -i q.sql',
+      ['10.9.8.7', 'TtgProdDb', 'ttg_reader', 'Pa;ss w0rd!']],
+    ['SQLCMD.EXE -Sdbhost01 -Ureader -PHunter2x -Q "select 1"', ['dbhost01', 'reader', 'Hunter2x']],
+    ["bcp dbo.t out f.dat -S dbhost02 -d Sales -U loader -P 'Lo@der9'", ['dbhost02', 'Sales', 'loader', 'Lo@der9']],
+    ['mysql -h mysql.internal -u root -pS3cretRoot shop', ['mysql.internal', 'root', 'S3cretRoot']],
+    ['pg_dump -h pg.internal -U backup -d ledger -p 5432', ['pg.internal', 'backup', 'ledger']],
+    ['Invoke-Sqlcmd -ServerInstance sql01 -Database Crm -Username app -Password AppPw77', ['sql01', 'Crm', 'app ', 'AppPw77']],
+  ]) {
+    const out = r(cmd)
+    for (const v of leaks) assert.ok(gone(out, v), `"${v}" leaked in: ${out}`)
+    assert.ok(has(out), `no mask in: ${out}`)
+  }
+  // the rest of the command still reads, and the non-connection flags are kept
+  assert.equal(r('sqlcmd -S h -U u -P p -I -b -y 0 -i q.sql'),
+    `sqlcmd -S ${REDACTED} -U ${REDACTED} -P ${REDACTED} -I -b -y 0 -i q.sql`)
+  assert.equal(r('psql -h h -p 5432'), `psql -h ${REDACTED} -p 5432`)
+})
+
+test('DB-CLI masking stays inside that one command', () => {
+  for (const cmd of ['git log -S needle -p', 'ssh -p 22 host', 'echo sqlcmd; git log -S x', 'mysql -p shop', 'grep -h -d skip x']) {
+    assert.equal(r(cmd), cmd)
+  }
+  assert.equal(r('sqlcmd -S h -i q.sql && git log -S needle'), `sqlcmd -S ${REDACTED} -i q.sql && git log -S needle`)
+  assert.equal(r(r('sqlcmd -S h -P p')), r('sqlcmd -S h -P p'), 'idempotent')
 })
