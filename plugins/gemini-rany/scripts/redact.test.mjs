@@ -215,3 +215,18 @@ test('DB-CLI masking stays inside that one command', () => {
   assert.equal(r('sqlcmd -S h -i q.sql && git log -S needle'), `sqlcmd -S ${REDACTED} -i q.sql && git log -S needle`)
   assert.equal(r(r('sqlcmd -S h -P p')), r('sqlcmd -S h -P p'), 'idempotent')
 })
+
+test('nuget feed address and user are masked with its key (room member, 2026-12-18)', () => {
+  assert.equal(r('dotnet nuget push pkgs/X.2.2.2.nupkg --source https://nuget.corp.local/v3/index.json --no-service-endpoint --api-key oy2abcSECRETkey'),
+    `dotnet nuget push pkgs/X.2.2.2.nupkg --source ${REDACTED} --no-service-endpoint --api-key ${REDACTED}`)
+  for (const [cmd, leaks] of [
+    ['nuget push p.nupkg -Source http://10.1.1.1/nuget -ApiKey KeyKey99', ['10.1.1.1', 'KeyKey99']],
+    ['dotnet nuget push p.nupkg -s https://f.local/x -k KeyKey99', ['f.local', 'KeyKey99']],
+    ['dotnet nuget add source https://pkgs.corp/v3 -n corp -u deployer -p pw9', ['pkgs.corp', 'deployer', 'pw9']],
+    ['dotnet nuget push p.nupkg --source=https://a.corp/c', ['a.corp']],
+  ]) {
+    const out = r(cmd)
+    for (const v of leaks) assert.ok(gone(out, v), `"${v}" leaked in: ${out}`)
+  }
+  assert.equal(r('dotnet nuget list source'), 'dotnet nuget list source')
+})

@@ -78,12 +78,16 @@ function rules() {
 // `sqlcmd -S … -d … -U … -P "…"` in full): they name a production server on a card other people read. Scoped to
 // the one command — from the tool's name to a newline or an unquoted ; | & — so `-S`/`-d`/`-h`/`-U` anywhere else
 // (`git log -S`, `ssh -h`) is untouched. Flags are case-sensitive, as these tools read them (sqlcmd -D is a DSN).
+// NuGet is here too: its feed address (`--source`/`-s`/`-Source`, `add source <url>`) and `--username`/`-u` name
+// an internal server (room member, 2026-12-18: `dotnet nuget push … --source <host>` showed the host); its
+// -k/-p/--api-key/--password were already masked above.
 const Q_VAL = `("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s"']+)`
 const SEGMENT = `(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\n;|&"'])*`
 const DB_CLIS = [
   { tool: /sqlcmd|osql|bcp/, flags: [new RegExp(`(\\s-)([SdUP])(\\s*)${Q_VAL}`, 'g')] },
   { tool: /mysql|mariadb|mysqldump|mysqladmin/, flags: [new RegExp(`(\\s-)([hu])(\\s*)${Q_VAL}`, 'g'), new RegExp(`(\\s-)(p)()${Q_VAL}`, 'g')] },
   { tool: /psql|pg_dump|pg_dumpall|pg_restore/, flags: [new RegExp(`(\\s-)([hUd])(\\s*)${Q_VAL}`, 'g')] },
+  { tool: /nuget/, flags: [new RegExp(`(\\s)((?:add|update)\\s+source|--source|-[Ss]ource|-s|--username|-[Uu]ser[Nn]ame|-u)([=\\s]+)${Q_VAL}`, 'g')] },
   { tool: /invoke-sqlcmd/, flags: [new RegExp(`(\\s-)(ServerInstance|Database|Username|HostName)(\\s+)${Q_VAL}`, 'gi')] },
 ].map(({ tool, flags }) => ({ re: new RegExp(`(?<![\\w-])(?:${tool.source})(?:\\.exe)?(?![\\w-])${SEGMENT}`, 'gi'), flags }))
 
