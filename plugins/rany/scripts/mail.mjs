@@ -26,6 +26,7 @@ import { dirname, join } from 'node:path'
 import { connect } from 'node:tls'
 import { connect as netConnect } from 'node:net'
 import { createInterface } from 'node:readline'
+import { pathToFileURL } from 'node:url'
 
 const stateDir = join(homedir(), '.rany-plugin')
 const mailFile = join(stateDir, 'mail.json')
@@ -63,6 +64,93 @@ function resolveFrom(cfg, wanted) {
   if (names.length === 1) return { from: names[0] }
   if (names.length === 0) return { error: 'no mail account is set up yet. Run /rany-mail to add one.' }
   return { error: `several accounts are set up (${names.join(', ')}) — say which one to send from.` }
+}
+
+// ── which mailbox a SEAT sends from (db/0587) ──────────────────────────────────────────────────────
+// The owner picks, per work-room seat, the ONE address it sends from ("hangi agentin hangi gmaili kullanacagini
+// secebiliyor muyuz?", 2026-12-18). RANY stores only the address; the password is here. So the binding is enforced
+// HERE, at the only place that can send: a seat that has an address may not send from any other.
+
+const bindFile = join(stateDir, 'bindings.json')
+const normPath = (p) => String(p ?? '').replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase()
+
+/** The work-room seats this session holds: bound to this exact session when Claude Code says which one it is,
+ *  else every seat bound in this directory (an MCP server runs in the session's project directory). */
+export function heldSeats(bindings, { sessionId = null, cwd = '' } = {}) {
+  const rooms = Object.entries(bindings ?? {}).filter(([, e]) => e && typeof e === 'object' && e.room)
+  const bySession = sessionId ? rooms.filter(([, e]) => e.sessionId === sessionId) : []
+  const chosen = bySession.length ? bySession : rooms.filter(([, e]) => e.dir && normPath(e.dir) === normPath(cwd))
+  return chosen.map(([id]) => String(id))
+}
+
+/**
+ * Decide the seat a send is for and the address it must go out from. `lookup(agentId)` resolves a seat's address
+ * (null = none set; throws when RANY cannot be asked). Returns { seat, mailFrom } or { error }.
+ *
+ * Fails CLOSED: a seat whose address cannot be checked does not send, because "could not ask" must not become
+ * "any mailbox will do". A session that holds no seat is not bound by any of this.
+ */
+export async function seatSender({ seats, agentId, lookup }) {
+  const wanted = agentId ? String(agentId) : null
+  if (seats.length === 0) return { seat: wanted, mailFrom: wanted ? await safeLookup(lookup, wanted) : null }
+  if (wanted && !seats.includes(wanted)) return { error: `seat ${wanted} is not held by this session.` }
+  if (!wanted && seats.length > 1) {
+    const set = []
+    for (const s of seats) {
+      const r = await safeLookup(lookup, s)
+      if (r?.error) return r
+      if (r) set.push(s)
+    }
+    if (set.length) return { error: `this session holds several seats (${seats.join(', ')}) — pass agentId so the mail goes out from that seat's own address.` }
+    return { seat: null, mailFrom: null }
+  }
+  const seat = wanted ?? seats[0]
+  const mailFrom = await safeLookup(lookup, seat)
+  return mailFrom?.error ? mailFrom : { seat, mailFrom }
+}
+
+async function safeLookup(lookup, agentId) {
+  try { return (await lookup(agentId)) ?? null } catch (e) {
+    return { error: `could not check which mailbox seat ${agentId} sends from (${e.message}) — not sending.` }
+  }
+}
+
+/** Apply a seat's address to a send: the address in force, or { error } when the call or this computer disagrees. */
+export function applySeatSender(cfg, mailFrom, askedFrom) {
+  if (!mailFrom) return null
+  const names = accountsOf(cfg)
+  const hit = names.find((n) => n.toLowerCase() === mailFrom.toLowerCase())
+  if (askedFrom && String(askedFrom).trim().toLowerCase() !== mailFrom.toLowerCase())
+    return { error: `this seat sends only from ${mailFrom} (its owner chose it in RANY), not ${askedFrom}.` }
+  if (!hit) return { error: `this seat sends from ${mailFrom}, but no app password is stored for it on this computer. Set it up with /rany-mail.` }
+  return { from: hit }
+}
+
+function ranyConfig() {
+  let file = {}
+  try { file = JSON.parse(readFileSync(join(stateDir, 'rany.json'), 'utf8')) } catch { /* env only */ }
+  const apiUrl = (process.env.RANY_API_URL || file.apiUrl || 'https://www.rany.work/api').replace(/\/+$/, '')
+  const token = String(process.env.RANY_PERSONA_TOKEN || file.token || '').trim().replace(/^['"]|['"]$/g, '').trim()
+  return { apiUrl, token }
+}
+
+/** The seat's address from RANY (GET /personas/@self/rooms/{agentId}/identity → mailFrom). */
+async function lookupSeatMail(agentId) {
+  const { apiUrl, token } = ranyConfig()
+  if (!token) throw new Error('no RANY persona token')
+  const r = await fetch(`${apiUrl}/personas/@self/rooms/${encodeURIComponent(agentId)}/identity`, {
+    headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000),
+  })
+  if (r.status === 404) return null
+  if (!r.ok) throw new Error(`RANY answered ${r.status}`)
+  const j = await r.json()
+  return typeof j?.mailFrom === 'string' && j.mailFrom ? j.mailFrom : null
+}
+
+function mySeats() {
+  let b = {}
+  try { b = JSON.parse(readFileSync(bindFile, 'utf8')).boards ?? {} } catch { /* none */ }
+  return heldSeats(b, { sessionId: process.env.CLAUDE_CODE_SESSION_ID || null, cwd: process.cwd() })
 }
 
 // ── SMTP, spoken directly ────────────────────────────────────────────────────────────────────────
@@ -260,8 +348,10 @@ const TOOLS = [
   {
     name: 'send_email',
     description: 'Send an email from the owner\'s own mailbox. `from` names which stored address it goes '
-      + 'out from (omit it and the default is used). Gmail keeps its own copy in Sent. The app password '
-      + 'lives on this computer and is never sent to RANY. Ask the owner before sending to anyone new.',
+      + 'out from (omit it and the default is used). In a work room, pass your seat\'s `agentId`: when the '
+      + 'owner chose a mailbox for that seat, the mail goes out from it and from no other. Gmail keeps its own '
+      + 'copy in Sent. The app password lives on this computer and is never sent to RANY. Ask the owner before '
+      + 'sending to anyone new.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -271,6 +361,7 @@ const TOOLS = [
         cc: { type: 'array', items: { type: 'string' } },
         from: { type: 'string', description: 'Which stored address to send from; default when omitted' },
         replyTo: { type: 'string' },
+        agentId: { type: 'string', description: 'Your work-room seat id, when you sit in a room' },
       },
       required: ['to', 'subject', 'body'],
       additionalProperties: false,
@@ -278,8 +369,13 @@ const TOOLS = [
   },
   {
     name: 'list_email_accounts',
-    description: 'The addresses this computer can send mail from, and which is the default. No secrets.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    description: 'The addresses this computer can send mail from, which is the default, and — for a work-room '
+      + 'seat — the one address its owner chose for it. No secrets.',
+    inputSchema: {
+      type: 'object',
+      properties: { agentId: { type: 'string', description: 'Your work-room seat id, when you sit in a room' } },
+      additionalProperties: false,
+    },
   },
 ]
 
@@ -309,14 +405,19 @@ async function handle(msg) {
 
   const cfg = load()
   const args = params?.arguments ?? {}
+  const bound = await seatSender({ seats: mySeats(), agentId: args.agentId, lookup: lookupSeatMail })
   if (params?.name === 'list_email_accounts') {
     return ok(id, JSON.stringify({
       accounts: accountsOf(cfg).map((a) => ({ address: a, isDefault: a === cfg.default })),
+      ...(bound.mailFrom && !bound.error ? { seat: bound.seat, seatSendsFrom: bound.mailFrom } : {}),
     }))
   }
   if (params?.name !== 'send_email') return toolError(id, `unknown tool: ${params?.name}`)
 
-  const { from, error } = resolveFrom(cfg, args.from)
+  if (bound.error) return toolError(id, bound.error)
+  const forced = applySeatSender(cfg, bound.mailFrom, args.from)
+  if (forced?.error) return toolError(id, forced.error)
+  const { from, error } = forced ?? resolveFrom(cfg, args.from)
   if (error) return toolError(id, error)
   const to = (Array.isArray(args.to) ? args.to : [args.to]).filter(isEmail)
   const cc = (Array.isArray(args.cc) ? args.cc : []).filter(isEmail)
@@ -337,9 +438,11 @@ async function handle(msg) {
   return ok(id, JSON.stringify({ sent: true, from, to, cc, subject }))
 }
 
-// ── entry ────────────────────────────────────────────────────────────────────────────────────────
+// ── entry ──── (only when run, not when a test imports the pure helpers above)
+const isMain = !!process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href
+// ──────────────────────────────────────────────────────────────────────────────────────
 const argv = process.argv.slice(2)
-if (argv.includes('--setup')) {
+if (!isMain) { /* imported */ } else if (argv.includes('--setup')) {
   process.exit(await setup(argOf(argv, '--setup'), argv))
 } else if (argv.includes('--list')) {
   const cfg = load()
