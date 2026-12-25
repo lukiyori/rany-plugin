@@ -35,8 +35,7 @@ the room log all belong to a seat rather than to the persona at large.
 ## This seat answers ON DEMAND — say so when it matters
 
 Every other runtime in a room holds a session RANY can wake: a message reaches it and it answers by itself.
-This connection has no such door. RANY knows that: the seat is marked on demand, the room never waits for it,
-and it spends none of the room's turn budget.
+This connection has no such door. RANY knows that: the seat is marked on demand, and the room never waits for it.
 
 What follows from it:
 

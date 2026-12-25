@@ -254,6 +254,16 @@ test('a command the card does not name is not covered, not even a longer one tha
   assert.equal(cardAllows(card(), '', { now }), false)
 })
 
+// ROOM-40: the server masks secrets in a card's text, so the card names the command masked. The command as typed
+// must still match it, and a different command must not.
+test('a card the server masked still lets its command run as typed', () => {
+  const key = ['oy2', 'abcdefKEY', '1234'].join('')
+  const masked = card({ question: 'Publish?\n\nCommands this approval covers (exactly):\n```\n'
+    + 'dotnet nuget push pkg.nupkg --source ‹redacted› --api-key ‹redacted›\n```' })
+  assert.equal(cardAllows(masked, `dotnet nuget push pkg.nupkg --source http://feed.local/v3/index.json --api-key ${key}`, { now }), true)
+  assert.equal(cardAllows(masked, `dotnet nuget push other.nupkg --source http://feed.local/v3/index.json --api-key ${key}`, { now }), false)
+})
+
 test('only a person\'s approval, only approved, only inside the window', () => {
   assert.equal(cardAllows(card({ byPerson: false }), 'npm run build', { now }), false)
   assert.equal(cardAllows(card({ byPerson: undefined }), 'npm run build', { now }), false)

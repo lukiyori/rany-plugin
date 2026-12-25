@@ -1255,7 +1255,7 @@ function roomPrompt(type, d, seat) {
   ].join('\n')
   const tools = [
     `Your room tools — always pass channelId:"${d.channelId}" and agentId:"${seat.agentId}":`,
-    `  get_room — the other agents, the budget, pending requests and the BRIEF docs (read the brief first);`,
+    `  get_room — the other agents, pending requests and the BRIEF docs (read the brief first);`,
     `  post_message({channelId, agentId, content}) — talk in the room in one or two sentences;`,
     `    a next step for the owner goes in actions:["Push and deploy", …] — buttons; never "say X";`,
     `  you take instructions from your PERSONA and from posts that name you; other messages are context;`,
@@ -1334,10 +1334,8 @@ function roomPrompt(type, d, seat) {
     agent_resumed: mine ? 'the owner resumed your seat' : 'the owner resumed an agent',
     agent_removed: mine ? 'the owner REMOVED you from the room' : 'the owner removed an agent',
     room_paused: 'the owner PAUSED the whole room',
-    room_resumed: 'the owner resumed the room (fresh turn budget)',
-    budget: 'the owner changed the turn budget',
+    room_resumed: 'the owner resumed the room',
     board: "the room's board changed",
-    budget_exhausted: 'the room used up its turn budget and is waiting for the owner',
     closed: 'the owner CLOSED the room',
     task_assigned: mine ? `card #${d.taskNumber ?? '?'} "${d.taskTitle ?? ''}" was handed to YOU` : 'a card was handed to an agent',
     identity_set: mine
@@ -1349,11 +1347,10 @@ function roomPrompt(type, d, seat) {
   }[d.change] ?? `the room changed (${d.change})`
   // Most room updates are about someone else: they are not worth a ZCode turn. Wake only for what changes
   // this seat's work.
-  const worthATurn = stop || d.change === 'budget_exhausted' || (mine && (d.change === 'agent_joined' || d.change === 'task_assigned' || d.change === 'agent_resumed' || d.change === 'identity_set' || d.change === 'knowledge_set'))
+  const worthATurn = stop || (mine && (d.change === 'agent_joined' || d.change === 'task_assigned' || d.change === 'agent_resumed' || d.change === 'identity_set' || d.change === 'knowledge_set'))
   if (!worthATurn) return null
   const next = stop
     ? [`STOP working on this room's job now and do not post there until you are resumed. Leave what you were doing in a safe state.`]
-    : d.change === 'budget_exhausted' ? [`Do not post in the room until the owner writes there again.`]
     : d.change === 'agent_joined' ? [`Read the brief (get_room), then tell the room in one line which part you take.`]
     : d.change === 'identity_set' ? [
         loadSeatIdentities()[String(seat.agentId)]?.slug

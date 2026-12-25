@@ -250,7 +250,12 @@ export function cardAllows(card, command, { now = Date.now(), windowMs = 15 * 60
   if (!Number.isFinite(at) || now - at > windowMs || now < at - 60_000) return false
   const cmd = normCommand(command)
   if (!cmd) return false
-  return String(card.question ?? '').split('\n').some((line) => normCommand(line) === cmd)
+  // The server masks secrets in a card's text (ROOM-40 backstop, McpEndpoints request_permission), so a command
+  // that carries one (`nuget push … --api-key K`) shows on the card masked. Compare it masked too — by the
+  // same shape rules (the server has no local env, so no known-value layer). This loosens nothing that matters:
+  // cardApproval only gets here for a command this seat's OWN card index names exactly, as typed.
+  const masked = normCommand(redactShapes(cmd))
+  return String(card.question ?? '').split('\n').some((line) => { const l = normCommand(line); return l === cmd || l === masked })
 }
 
 /** What the runtime is told when a card allowed the call. */

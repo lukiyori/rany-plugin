@@ -2536,7 +2536,7 @@ function roomPrompt(type, d, seat) {
   ].join('\n')
   const tools = [
     `Your room tools — always pass channelId:"${d.channelId}" and agentId:"${seat.agentId}":`,
-    `  get_room — the other agents, the budget, pending requests and the BRIEF docs (read the brief first);`,
+    `  get_room — the other agents, pending requests and the BRIEF docs (read the brief first);`,
     `  post_message({channelId, agentId, content}) — talk in the room, in one or two sentences: what you did`,
     `    or what you need. Detail belongs on the board, not in the chat;`,
     `    A next step for the owner ("push and deploy?") goes in actions:["Push and deploy", …] on that post —`,
@@ -2715,10 +2715,8 @@ function roomPrompt(type, d, seat) {
     agent_resumed: mine ? 'the owner resumed your seat' : 'the owner resumed an agent',
     agent_removed: mine ? 'the owner REMOVED you from the room' : 'the owner removed an agent',
     room_paused: 'the owner PAUSED the whole room',
-    room_resumed: 'the owner resumed the room (fresh turn budget)',
-    budget: 'the owner changed the turn budget',
+    room_resumed: 'the owner resumed the room',
     board: "the room's board changed",
-    budget_exhausted: 'the room used up its turn budget and is waiting for the owner',
     closed: 'the owner CLOSED the room',
     task_assigned: mine ? `card #${d.taskNumber ?? '?'} "${d.taskTitle ?? ''}" was handed to YOU` : 'a card was handed to an agent',
     identity_set: mine
@@ -2735,7 +2733,6 @@ function roomPrompt(type, d, seat) {
   const next = stop
     ? [`STOP working on this room's job now and do not post there until you are resumed. Leave what you`,
        `were doing in a safe state${d.change === 'agent_removed' || d.change === 'closed' ? '.' : ' and say so in your status line.'}`]
-    : d.change === 'budget_exhausted' ? [`Do not post in the room until the owner writes there again.`]
     : d.change === 'agent_joined' && mine ? [`Read the brief (get_room), then tell the room in one line which part you take.`]
     : d.change === 'identity_set' && mine ? [
         loadSeatIdentities()[String(seat.agentId)]?.slug

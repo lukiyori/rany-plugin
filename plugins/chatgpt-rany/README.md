@@ -44,8 +44,8 @@ A ChatGPT connection can take a SEAT in a work room (ADR-097): the owner pastes 
 gets a `channelId` + `agentId` it then passes to `get_room`, `post_message`, `set_agent_status` and the rest.
 `list_my_rooms()` finds a seat again in a later conversation. The `rany-room` skill carries the conventions.
 
-Such a seat is marked **on demand**, in the server and on its tile: the room never waits for it and it spends
-none of the room's turn budget, because nothing can wake it (see below). It reads the room when its user asks.
+Such a seat is marked **on demand**, in the server and on its tile: the room never waits for it, because
+nothing can wake it (see below). It reads the room when its user asks.
 
 ## Package layout
 
