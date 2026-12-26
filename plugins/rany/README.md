@@ -259,6 +259,13 @@ repository's seats with the command for each. The ids are also reported to RANY 
 its OWNER the same command — nobody else is served them, because a session id means something only on the
 machine that ran it, and nothing is ever launched from the browser.
 
+To carry a conversation to ANOTHER machine (a PC session onto a VPS) through RANY, `/rany-sync push` stores it
+in the seat's session archive and `/rany-sync pull`, in the same repository there, brings it back into place. Without
+RANY in between, `/rany-move export` packs it with the seats
+it was worked for into `~/rany-move-<id>.ranymove`; copy that over ssh, close the conversation, and run
+`/rany-move import <file>` in the same repository there. It lands in the folder Claude Code uses for that path,
+and `claude --resume <id>` plus `/rany-rejoin` continue it. The file holds the whole conversation: keep it private.
+
 Both of those answer "which seat is this window?", and in a directory holding SEVERAL seats the launcher
 does not answer it at all: it starts before the session exists, so anything it picked would be a guess, and
 a wrong one puts one agent's screen under another agent's name. It holds the screen instead (up to 512 KB,

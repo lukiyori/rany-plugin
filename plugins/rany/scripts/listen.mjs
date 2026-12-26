@@ -45,7 +45,8 @@ import { redact, describeTranscript } from './session-archive.mjs'
 import { knowledgeEntry, knowledgeBlock } from './seat-knowledge.mjs'
 import { commandIsOurs, commandTarget } from './statusline.mjs'
 import { transcriptModel } from './seat-model.mjs'
-import { gzipSync } from 'node:zlib'
+import { gunzipSync, gzipSync } from 'node:zlib'
+import { BUNDLE_EXT, decodeBundle, encodeBundle, packSession, pickArchive, projectSlug, unpackSession } from './session-move.mjs'
 
 const WAKE = 2   // exit code asyncRewake watches for
 const QUIET = 0  // "nothing to say" — the session is not disturbed
@@ -1814,6 +1815,173 @@ if (process.argv.includes('--title')) {
  *  (the /rany-resume command). Read-only, no network, no server call. */
 if (process.argv.includes('--resume')) {
   process.stdout.write(resumeListing() + '\n')
+  process.exit(QUIET)
+}
+
+/**
+ * `--move-export [sessionId] [--memory] [--out <file>]` and `--move-import <file> [--overwrite]` (/rany-move,
+ * ROOM-74): carry a conversation to another machine — the owner moving a seat's session from their PC to a VPS.
+ * Export packs the transcript (this window's by default) with the seats it was worked for; import, run in the
+ * repository on the new machine, puts it where Claude Code looks for that directory, re-points its working
+ * directory, and remembers the seats so /rany-rejoin there offers them. No server call: the seat itself is the
+ * persona's, and /rany-rejoin re-binds it under the persona's token wherever it is typed.
+ */
+const argAfter = (flag) => {
+  const i = process.argv.indexOf(flag)
+  const v = i >= 0 ? process.argv[i + 1] : undefined
+  return v && !v.startsWith('--') ? v : undefined
+}
+if (process.argv.includes('--move-export')) {
+  const id = argAfter('--move-export') ?? sessionId
+  if (!id) {
+    process.stdout.write('RANY: name the conversation to move — /rany-resume lists this repository\'s session ids.\n')
+    process.exit(QUIET)
+  }
+  const seats = allSeatsForRepo()
+    .filter(([, s]) => (Array.isArray(s?.sessions) ? s.sessions : []).some((x) => String(x?.id) === String(id)))
+    .map(([agentId, s]) => ({ agentId, ...s }))
+  try {
+    const bundle = packSession({ projectsDir: join(homedir(), '.claude', 'projects'), fromDir: projectDir, sessionId: id,
+      seats, memory: process.argv.includes('--memory') })
+    const out = argAfter('--out') ?? join(homedir(), `rany-move-${String(id).slice(0, 8)}${BUNDLE_EXT}`)
+    const buf = encodeBundle(bundle)
+    writeFileSync(out, buf, { mode: 0o600 })
+    const kb = Math.max(1, Math.round(buf.length / 1024))
+    process.stdout.write([
+      `RANY: packed conversation ${id} (${bundle.files.length} file(s), ${kb} KB) into ${out}`,
+      seats.length ? `  seats it carries: ${seats.map((s) => `${s.name ?? s.agentId} (${s.agentId})`).join(', ')}` : '  no work-room seat was worked in it',
+      `  It holds everything read and run in that conversation: copy it only over ssh, e.g.`,
+      `    scp "${out}" <host>:~/`,
+      `  Then CLOSE the conversation here (two machines must not write one conversation), and in the repository on the`,
+      `  new machine run /rany-move import ~/${out.split(/[\\/]/).pop()} — or, without Claude open there:`,
+      `    node <rany plugin>/scripts/listen.mjs --move-import ~/${out.split(/[\\/]/).pop()}`,
+    ].join('\n') + '\n')
+  } catch (e) {
+    process.stdout.write(`RANY: could not pack it — ${e.message}\n`)
+  }
+  process.exit(QUIET)
+}
+/** Remember a moved conversation's seats for THIS directory, with it as their last session, so /rany-rejoin
+ *  offers them and /rany-resume lists the conversation here. */
+function adoptMovedSeats(bundle) {
+  if (!bundle.seats?.length) return
+  const repos = loadSeatHistory()
+  const key = norm(projectDir)
+  const seats = repos[key] ?? {}
+  for (const s of bundle.seats) {
+    const was = seats[s.agentId]
+    seats[s.agentId] = {
+      ...(was ?? {}), channelId: s.channelId, guildId: s.guildId ?? was?.guildId ?? null, name: s.name ?? was?.name ?? null,
+      agent: 'claude', dir: projectDir, lastJoined: was?.lastJoined ?? new Date().toISOString(),
+      roomName: s.roomName ?? was?.roomName ?? null,
+      sessions: [{ id: bundle.sessionId, ts: new Date().toISOString(), closedAt: new Date().toISOString() },
+        ...(Array.isArray(was?.sessions) ? was.sessions : []).filter((x) => String(x?.id) !== bundle.sessionId)].slice(0, SEAT_SESSIONS_KEPT),
+    }
+  }
+  repos[key] = seats
+  saveSeatHistory(repos)
+}
+
+/** A presigned GET → its bytes, or null. Follows no redirect: storage answers the presigned URL itself. */
+function getBytes(url, timeoutMs = 300_000) {
+  return new Promise((resolve) => {
+    let u
+    try { u = new URL(url) } catch { return resolve(null) }
+    const send = u.protocol === 'http:' ? httpRequest : httpsRequest
+    const req = send(u, { method: 'GET', agent: false, timeout: timeoutMs }, (res) => {
+      if (res.statusCode !== 200) { res.resume(); return resolve(null) }
+      const chunks = []
+      res.on('data', (d) => chunks.push(d))
+      res.on('end', () => resolve(Buffer.concat(chunks)))
+      res.on('error', () => resolve(null))
+    })
+    req.on('timeout', () => req.destroy())
+    req.on('error', () => resolve(null))
+    req.end()
+  })
+}
+
+/**
+ * `--sync-push` / `--sync-pull [sessionId] [--overwrite]` (/rany-sync, ROOM-75): the same move as /rany-move, with
+ * RANY as the carrier instead of a file. Push uploads THIS conversation to the seat's session archive now (ADR-111:
+ * redacted on this machine, gzipped, owner + this persona only) rather than when the window closes; pull, in the
+ * repository on another machine, downloads this persona's latest archive (or the one named), writes it where Claude
+ * Code looks for this directory and re-points it, like an import. The owner (2026-12-26): "sen bunu RANY'e store et,
+ * başka bir yerden açınca oradan sync edebilelim".
+ */
+if (process.argv.includes('--sync-push')) {
+  const seats = mySeatIds()
+  const transcript = sessionId ? join(homedir(), '.claude', 'projects', projectSlug(projectDir), `${sessionId}.jsonl`) : null
+  if (!seats.length) {
+    process.stdout.write('RANY: this conversation holds no work-room seat, and RANY keeps only seated work. /rany-move export packs it into a file instead.\n')
+  } else if (!transcript || !existsSync(transcript)) {
+    process.stdout.write(`RANY: could not find this conversation's transcript${transcript ? ` (${transcript})` : ''}.\n`)
+  } else if (statSync(transcript).size > ARCHIVE_MAX_RAW) {
+    process.stdout.write(`RANY: this conversation is over ${Math.round(ARCHIVE_MAX_RAW / 1048576)} MB, more than RANY keeps — /rany-move export carries it as a file.\n`)
+  } else {
+    const ok = await archiveOne({ runtime: 'claude', sessionId, agentId: seats[0], path: transcript, cwd: projectDir })
+      .catch(() => false)
+    const mb = (statSync(transcript).size / 1048576).toFixed(1)
+    process.stdout.write(ok
+      ? [`RANY: this conversation (${sessionId}, ${mb} MB) is stored in RANY, secrets masked, for seat ${seats[0]}.`,
+        `  On the other machine, in the same repository: /rany-sync pull — then claude --resume ${sessionId} in a new terminal and /rany-rejoin ${seats[0]}.`,
+        `  Close it here first: two machines must not continue one conversation.`].join('\n') + '\n'
+      : 'RANY: the upload did not go through (offline, or RANY refused it) — try again in a moment; ~/.rany-plugin/routing.log has the reason.\n')
+  }
+  process.exit(QUIET)
+}
+if (process.argv.includes('--sync-pull')) {
+  try {
+    const want = argAfter('--sync-pull')
+    const list = await getJson(`/personas/@self/archives?limit=20${want ? `&sessionId=${encodeURIComponent(want)}` : ''}`, 15_000)
+    if (!list) throw new Error('RANY did not answer (is this machine set up with the persona\'s token?)')
+    const pick = pickArchive(list.archives ?? [], { sessionId: want, dir: projectDir })
+    if (!pick) throw new Error(want ? `no stored conversation ${want} for this persona` : 'this persona has no stored conversation yet — run /rany-sync push on the other machine first')
+    const dl = await getJson(`/personas/@self/archives/${pick.id}/download`, 15_000)
+    const gz = dl?.url ? await getBytes(dl.url) : null
+    if (!gz) throw new Error('the download failed — try again')
+    const text = gunzipSync(gz).toString('utf8')
+    const bundle = { kind: 'rany-move', v: 1, sessionId: pick.sessionId, fromDir: pick.repo || projectDir,
+      seats: [{ agentId: pick.agentId, channelId: pick.channelId, name: pick.seatName ?? null }],
+      files: [{ path: `${pick.sessionId}.jsonl`, text }] }
+    const r = unpackSession(bundle, { projectsDir: join(homedir(), '.claude', 'projects'), toDir: projectDir,
+      overwrite: process.argv.includes('--overwrite') })
+    adoptMovedSeats(bundle)
+    const others = (list.archives ?? []).filter((a) => a.id !== pick.id && a.runtime === 'claude').slice(0, 4)
+    process.stdout.write([
+      `RANY: pulled "${pick.title ?? pick.sessionId}" (${pick.seatName ?? 'seat ' + pick.agentId}, stored ${pick.updatedAt ?? pick.createdAt}) into ${projectDir}; working directory re-pointed in ${r.changed} record(s).`,
+      `  Continue it in a NEW terminal, in this directory:`,
+      `    claude --resume ${pick.sessionId}`,
+      `  then take its seat with /rany-rejoin ${pick.agentId} — close the conversation on the other machine first.`,
+      `  Secrets in it show as [REDACTED]; it rereads them from config if it needs them.`,
+      ...(others.length ? ['  Other stored conversations (/rany-sync pull <id>):',
+        ...others.map((a) => `    ${a.sessionId}  ${a.seatName ?? ''} · ${(a.title ?? '').slice(0, 60)} · ${a.updatedAt ?? ''}`)] : []),
+    ].join('\n') + '\n')
+  } catch (e) {
+    process.stdout.write(`RANY: could not pull it — ${e.message}\n`)
+  }
+  process.exit(QUIET)
+}
+if (process.argv.includes('--move-import')) {
+  const file = argAfter('--move-import')
+  try {
+    if (!file) throw new Error('give the .ranymove file to import')
+    const bundle = decodeBundle(readFileSync(file))
+    const r = unpackSession(bundle, { projectsDir: join(homedir(), '.claude', 'projects'), toDir: projectDir,
+      overwrite: process.argv.includes('--overwrite') })
+    adoptMovedSeats(bundle)
+    process.stdout.write([
+      `RANY: conversation ${bundle.sessionId} is in place for ${projectDir} (${r.written} file(s); working directory re-pointed in ${r.changed} record(s)).`,
+      `  Continue it in a NEW terminal, in this directory:`,
+      `    claude --resume ${bundle.sessionId}`,
+      bundle.seats?.length
+        ? `  then take its seat back there with /rany-rejoin ${bundle.seats[0].agentId}${bundle.seats.length > 1 ? ` (also: ${bundle.seats.slice(1).map((s) => s.agentId).join(', ')})` : ''} — the old machine's window must be closed first.`
+        : '  It was not worked for any work-room seat.',
+      `  Its earlier messages still name the old machine's paths (${bundle.fromDir}); tell it the repository is now ${projectDir}.`,
+    ].join('\n') + '\n')
+  } catch (e) {
+    process.stdout.write(`RANY: could not import it — ${e.message}\n`)
+  }
   process.exit(QUIET)
 }
 
