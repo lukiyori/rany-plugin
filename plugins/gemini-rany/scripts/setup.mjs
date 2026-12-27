@@ -55,7 +55,8 @@ if (Number(process.versions.node.split('.')[0]) < 22) {
 
 // The listener's stable path must exist before the policy names it (SessionStart refreshes it on every start).
 mkdirSync(STABLE, { recursive: true })
-for (const f of ['bridge.mjs', 'mcp-proxy.mjs']) copyFileSync(join(here, f), join(STABLE, f))
+// Every module the stable bridge imports (keep in step with STABLE_FILES in bridge.mjs).
+for (const f of ['bridge.mjs', 'mcp-proxy.mjs', 'repo-rules.mjs', 'redact.mjs', 'seat-knowledge.mjs']) copyFileSync(join(here, f), join(STABLE, f))
 if (existsSync(join(here, '..', 'version.json'))) copyFileSync(join(here, '..', 'version.json'), join(STABLE, 'version.json'))
 
 const token = value('--token')

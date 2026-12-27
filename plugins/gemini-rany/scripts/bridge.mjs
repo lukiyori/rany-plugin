@@ -501,11 +501,15 @@ function listenerInstruction(sessionId) {
   ].join('\n')
 }
 
+/** Every module the stable bridge imports, and the proxy. A file missing here makes the stable listener die
+ *  at start with ERR_MODULE_NOT_FOUND (redact.mjs and seat-knowledge.mjs were, until 0.14.6). setup.mjs copies the same list. */
+const STABLE_FILES = ['bridge.mjs', 'mcp-proxy.mjs', 'repo-rules.mjs', 'redact.mjs', 'seat-knowledge.mjs']
+
 /** Copy the scripts to ~/.rany-plugin/gemini so the listener command stays stable across extension updates. */
 function syncStable() {
   try {
     mkdirSync(STABLE, { recursive: true })
-    for (const f of ['bridge.mjs', 'mcp-proxy.mjs', 'repo-rules.mjs']) {
+    for (const f of STABLE_FILES) {
       const src = join(here, f)
       if (!existsSync(src) || samePath(src, join(STABLE, f))) continue
       const next = readFileSync(src)
