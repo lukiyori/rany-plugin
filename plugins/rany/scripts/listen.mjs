@@ -28,6 +28,8 @@ import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { roomRoutingContextLines } from './room-routing-context.mjs'
 import { sessionAnnouncement } from './seat-session.mjs'
+import { CONDUCTOR_MAX_DEFAULT, addLedgerLine, canAddSeat, conductorSummary, conductorWake, isConductor,
+  normalizeState, seatOfWorktree, seatsToReleaseOnOff, sessionSeats, setConductor, setSubAgent, subAgentRules, worktreePath } from './seat-conductor.mjs'
 import { inviteCodeIn, inviteCodeToJoin } from './prompt-invite.mjs'
 import { seatTitleOf, titleSequence } from './seat-title.mjs'
 import { loadRepoRules, repoRulesLines, checkToolCall, refusalReason, sessionBrief } from './repo-rules.mjs'
@@ -111,6 +113,20 @@ const norm = (p) => p.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase()
 function loadBindings() {
   try { return JSON.parse(readFileSync(bindFile, 'utf8')).boards ?? {} } catch { return {} }
 }
+
+/** Conductor mode (ADR-133): which sessions hold several seats, their sub-agents and ledgers. */
+const conductorFile = join(homedir(), '.rany-plugin', 'conductor.json')
+function loadConductor() {
+  try { return normalizeState(JSON.parse(readFileSync(conductorFile, 'utf8'))) } catch { return normalizeState(null) }
+}
+function saveConductor(state) {
+  mkdirSync(dirname(conductorFile), { recursive: true })
+  writeFileSync(conductorFile, JSON.stringify(state, null, 2))
+}
+const conducting = (sid = sessionId) => isConductor(loadConductor(), sid)
+const conductorMax = () => Math.max(1, Number(config.seats?.conductorMax) || CONDUCTOR_MAX_DEFAULT)
+/** This script's own path, for the commands a conductor wake names. */
+const listenPath = () => decodeURIComponent(new URL(import.meta.url).pathname).replace(/^\/([A-Za-z]:)/, '$1')
 
 /**
  * Tell the `rany-term` launcher around this session WHICH SEAT it is mirroring (ADR-050).
@@ -459,6 +475,14 @@ function releasedLine(dropped) {
     + ` terminal (/rany-rejoin ${dropped[0].id}) if you still want it there. This window now answers only the seat above.`]
 }
 
+/** In a conductor session (ADR-133), what a join/rejoin adds: the seat is one of several, worked by a sub-agent. */
+function conductorJoinLines(sid = sessionId) {
+  if (!conducting(sid)) return []
+  const n = sessionSeats(loadBindings(), sid).length
+  return [`RANY CONDUCTOR: this session now conducts ${n} room${n === 1 ? '' : 's'}. Do NOT start this room's work in the`
+    + ` main thread: its wakes come with instructions to hand them to a sub-agent of its own (\`--brief <agentId>\`).`]
+}
+
 /** A durable, per-repository record of every board ever bound here, WITH its human names. Unlike a
  *  binding (which is session-scoped and dies with the window), this survives — so a fresh session can
  *  open and say "this repo has handled General (Rany) and Tasks (Cocktail) before — re-bind them?"
@@ -712,6 +736,8 @@ const REATTACH_REFUSALS = {
  * server no longer has is forgotten, so the next session is not offered it again.
  */
 async function reattachSeat(agentId, h, sid = sessionId) {
+  if (conducting(sid) && !canAddSeat(loadBindings(), sid, agentId, conductorMax()))
+    return `RANY: this conductor already holds ${conductorMax()} seats — /rany-leave one, or raise seats.conductorMax in ~/.rany-plugin/rany.json.`
   const res = await postJson(`/personas/@self/rooms/${agentId}/reattach`, { agent: 'claude', session: sid ?? undefined }, 6000)
   if (!res?.ok) {
     if (res?.body?.error === 'no_agent' || res?.body?.error === 'no_room') forgetSeat(agentId)
@@ -724,8 +750,9 @@ async function reattachSeat(agentId, h, sid = sessionId) {
     ? { dir: projectDir, agent: 'claude', sessionId: sid, ts: Date.now(),
         room: { channelId: seat.channelId, guildId: seat.guildId, name: seat.name, roomName: seat.roomName ?? null, invite: null } }
     : projectDir
-  // One seat per terminal: taking a seat back releases any other seat this same session was holding.
-  const dropped = releaseOtherSeats(boards, seat.agentId, sid)
+  // One seat per terminal: taking a seat back releases any other seat this same session was holding —
+  // unless the session conducts several rooms (ADR-133), each through a sub-agent of its own.
+  const dropped = conducting(sid) ? [] : releaseOtherSeats(boards, seat.agentId, sid)
   try {
     mkdirSync(dirname(bindFile), { recursive: true })
     writeFileSync(bindFile, JSON.stringify({ boards }, null, 2))
@@ -743,6 +770,7 @@ async function reattachSeat(agentId, h, sid = sessionId) {
     `RANY: THIS session holds its seat "${seat.name}" in work room ${seat.channelId} again (agentId ${seat.agentId})`
       + `${seat.state === 'paused' ? ' — the owner has it PAUSED, so wait to be resumed' : ''}.`,
     ...releasedLine(dropped),
+    ...conductorJoinLines(sid),
     ...resumeHint(earlier),
     `It is woken for that room until this session closes. Nothing to do now; when the room speaks to you,`,
     `get_room({channelId:"${seat.channelId}"}) catches you up and post_message({channelId:"${seat.channelId}", agentId:"${seat.agentId}", …}) answers.`,
@@ -820,6 +848,9 @@ async function reattachRememberedSeats({ deliberate = false } = {}) {
   // If this session already holds a seat, take none; otherwise take the single most-recently-joined seat
   // and NAME the rest, each with its own /rany-rejoin — they belong in their own terminals.
   let held = boardsHere().some((id) => { const e = claimedBy(id); return e && typeof e === 'object' && e.room })
+  // A conductor (ADR-133) takes them all, up to its cap — each room gets a sub-agent of its own.
+  const conductor = conducting()
+  if (conductor) held = false
   const seats = seatsForRepo().sort((a, b) =>
     String(b[1]?.lastJoined ?? '').localeCompare(String(a[1]?.lastJoined ?? '')))
   for (const [id, h] of seats) {
@@ -829,8 +860,9 @@ async function reattachRememberedSeats({ deliberate = false } = {}) {
       continue
     }
     if (!take || held) { offer.push([id, h]); continue }
+    if (conductor && !canAddSeat(loadBindings(), sessionId, id, conductorMax())) { offer.push([id, h]); continue }
     lines.push(await reattachSeat(id, h))
-    held = true
+    held = !conductor
   }
   // One compact block for everything on offer — not a full identity brief each, which is what a seat
   // actually taken prints. Nothing here has woken anything; it is a list and two commands.
@@ -1394,6 +1426,8 @@ function loadConfig() {
     // rany.json, or per shell with RANY_AUTO_REATTACH=1.
     seats: {
       autoReattach: envFlag(process.env.RANY_AUTO_REATTACH) ?? file.seats?.autoReattach ?? false,
+      // ADR-133: how many seats one conductor session may hold.
+      conductorMax: Number(file.seats?.conductorMax) || undefined,
     },
     // The built-in "standard command" floor card (git, rm -rf, a DB drop, …) is the terminal's own permission
     // prompt moved into the room. In Claude's "auto mode" (`bypassPermissions`) the owner has opted out of
@@ -1680,6 +1714,8 @@ async function joinSeat(code, sid = sessionId) {
   const held = Object.entries(boards).find(([, e]) => e && typeof e === 'object' && e.room?.invite === code)
   if (held && sid && held[1].sessionId === sid)
     return `RANY: this session already sits in that work room (channel ${held[1].room.channelId}) as "${held[1].room.name}" — agentId ${held[0]}.`
+  if (conducting(sid) && !canAddSeat(boards, sid, '', conductorMax()))
+    return `RANY: this conductor already holds ${conductorMax()} seats — /rany-leave one first, or raise seats.conductorMax in ~/.rany-plugin/rany.json.`
   const res = await postJson('/personas/@self/rooms/join',
     { code, name: `${basename(projectDir)} · Claude`.slice(0, 40), agent: 'claude', session: sid ?? undefined }, 6000)
   if (!res?.ok)
@@ -1690,8 +1726,8 @@ async function joinSeat(code, sid = sessionId) {
         room: { channelId: seat.channelId, guildId: seat.guildId, name: seat.name, roomName: seat.roomName ?? null, invite: code } }
     : projectDir
   // One seat per terminal: joining a new room in a session that already holds a seat MOVES it here,
-  // instead of leaving this window waking as two seats in two rooms.
-  const dropped = releaseOtherSeats(boards, seat.agentId, sid)
+  // instead of leaving this window waking as two seats in two rooms — unless it conducts (ADR-133).
+  const dropped = conducting(sid) ? [] : releaseOtherSeats(boards, seat.agentId, sid)
   try {
     mkdirSync(dirname(bindFile), { recursive: true })
     writeFileSync(bindFile, JSON.stringify({ boards }, null, 2))
@@ -1711,6 +1747,7 @@ async function joinSeat(code, sid = sessionId) {
       ? `RANY: THIS session took back the seat "${seat.name}" in the work room at channel ${seat.channelId} (agentId ${seat.agentId}) — it kept its name, identity and history.`
       : `RANY: THIS session joined the work room at channel ${seat.channelId} as "${seat.name}" (agentId ${seat.agentId}).`,
     ...releasedLine(dropped),
+    ...conductorJoinLines(sid),
     `From now on it is woken for that room, until this session closes.`,
     `Next: get_room({channelId:"${seat.channelId}"}) and read the brief documents it lists; then tell the room in ONE`,
     `line which part of the job you take — post_message({channelId:"${seat.channelId}", agentId:"${seat.agentId}", content:"…"}).`,
@@ -1741,6 +1778,90 @@ if (identityAt !== -1) {
   await ensureSeatIdentity(agentId, true)
   const lines = identityLines(agentId, { full: true })
   process.stdout.write((lines.length ? lines.join('\n') : `RANY: seat ${agentId} has no identity.`) + '\n')
+  process.exit(QUIET)
+}
+
+/** `--conduct [on|off]` (ADR-133): one terminal, several rooms — each worked by a background sub-agent. */
+const conductAt = process.argv.indexOf('--conduct')
+if (conductAt !== -1) {
+  const arg = String(process.argv[conductAt + 1] ?? '').trim().toLowerCase()
+  if (!sessionId) {
+    process.stdout.write('RANY: conductor mode needs a Claude Code session id (CLAUDE_CODE_SESSION_ID) — run it from inside the session.\n')
+    process.exit(QUIET)
+  }
+  if (arg === 'on') {
+    saveConductor(setConductor(loadConductor(), sessionId, true))
+    const n = sessionSeats(loadBindings(), sessionId).length
+    process.stdout.write([
+      `RANY: conductor mode is ON for this session (up to ${conductorMax()} rooms). /rany-join <link> and /rany-rejoin <agentId>`,
+      `now ADD a seat instead of moving this terminal. ${n ? `It holds ${n} seat${n === 1 ? '' : 's'} now.` : 'It holds no seat yet.'}`,
+      `From now on every room wake says which sub-agent takes it; this main thread only routes and keeps the ledger.`,
+    ].join('\n') + '\n')
+  } else if (arg === 'off') {
+    const boards = loadBindings()
+    const drop = seatsToReleaseOnOff(boards, sessionId)
+    for (const s of drop) delete boards[s.id]
+    try { writeFileSync(bindFile, JSON.stringify({ boards }, null, 2)) } catch { /* the summary below still says it */ }
+    saveConductor(setConductor(loadConductor(), sessionId, false))
+    await declareBoards(boardsHere())
+    process.stdout.write([`RANY: conductor mode is OFF — this terminal is back to one seat.`, ...releasedLine(drop)].join('\n') + '\n')
+  } else {
+    process.stdout.write(conductorSummary(loadConductor(), loadBindings(), sessionId) + '\n')
+  }
+  process.exit(QUIET)
+}
+
+/** `--conduct-agent <agentId> [ref]`: the conductor remembers which sub-agent works a seat (no ref = forget). */
+const conductAgentAt = process.argv.indexOf('--conduct-agent')
+if (conductAgentAt !== -1) {
+  const seatId = String(process.argv[conductAgentAt + 1] ?? '').trim()
+  const ref = String(process.argv[conductAgentAt + 2] ?? '').trim() || null
+  if (!/^[0-9]+$/.test(seatId) || !sessionId || !conducting()) {
+    process.stdout.write('RANY: --conduct-agent <agentId> <sub-agent id> — in a conductor session only (/rany-conduct on).\n')
+    process.exit(QUIET)
+  }
+  saveConductor(setSubAgent(loadConductor(), sessionId, seatId, ref))
+  process.stdout.write(`RANY: seat ${seatId} → ${ref ? `sub-agent ${ref}` : 'no sub-agent (the next wake starts one)'}.\n`)
+  process.exit(QUIET)
+}
+
+/** `--ledger <agentId> "<line>"`: the conductor keeps a room sub-agent's report — its whole memory of that room. */
+const ledgerAt = process.argv.indexOf('--ledger')
+if (ledgerAt !== -1) {
+  const seatId = String(process.argv[ledgerAt + 1] ?? '').trim()
+  const text = process.argv.slice(ledgerAt + 2).join(' ')
+  if (!/^[0-9]+$/.test(seatId) || !sessionId || !conducting()) {
+    process.stdout.write('RANY: --ledger <agentId> "<line>" — in a conductor session only (/rany-conduct on).\n')
+    process.exit(QUIET)
+  }
+  saveConductor(addLedgerLine(loadConductor(), sessionId, seatId, redactSecrets(text)))
+  process.stdout.write(`RANY: ledger for seat ${seatId} updated.\n`)
+  process.exit(QUIET)
+}
+
+/** `--brief <agentId>` (ADR-133): everything a room sub-agent starts with — the seat line, its identity, dossier and
+ *  journal, the repo rules, the room tools, and the conductor rules (own worktree, one seat, a ledger line). */
+const briefAt = process.argv.indexOf('--brief')
+if (briefAt !== -1) {
+  const seatId = String(process.argv[briefAt + 1] ?? '').trim()
+  const entry = /^[0-9]+$/.test(seatId) ? loadBindings()[seatId] : null
+  if (!entry || typeof entry !== 'object' || !entry.room || (sessionId && entry.sessionId !== sessionId)) {
+    process.stdout.write(`RANY: --brief takes a seat id this session holds (${mySeatIds().join(', ') || 'none'}).\n`)
+    process.exit(QUIET)
+  }
+  const channelId = String(entry.room.channelId)
+  await ensureSeatIdentity(seatId, false)
+  const repoDir = entry.dir || projectDir
+  process.stdout.write([
+    `You are "${entry.room.name ?? seatId}" (agentId ${seatId}) in the work room at channel ${channelId}${entry.room.roomName ? ` ("${entry.room.roomName}")` : ''}.`,
+    ...identityLines(seatId, { full: true }),
+    ...(await briefingLines(seatId, channelId)),
+    ...repoRulesFor(seatId, { full: true }),
+    ...roomToolLines(channelId, seatId),
+    // asPersona() reads the READY frame's name, which a one-shot command never has (and would hit its TDZ).
+    'You act as your RANY persona: posts are attributed to it by themselves — never sign them or name the model underneath.',
+    subAgentRules({ seatId, channelId, worktree: worktreePath(repoDir, seatId, repoDir.includes('\\') ? '\\' : '/'), repoDir }),
+  ].join('\n') + '\n')
   process.exit(QUIET)
 }
 
@@ -2112,9 +2233,14 @@ if (process.argv.includes('--post-guard')) {
 
 if (process.argv.includes('--rules-guard')) {
   const hook = await readHookInput()
-  const held = Object.entries(loadBindings())
-    .find(([, e]) => e && typeof e === 'object' && e.room && e.sessionId === sessionId)
+  const allHeld = Object.entries(loadBindings())
+    .filter(([, e]) => e && typeof e === 'object' && e.room && e.sessionId === sessionId)
   const cwd = typeof hook.cwd === 'string' && hook.cwd ? hook.cwd : projectDir
+  // A conductor (ADR-133) holds several seats; the call belongs to the room whose sub-agent works in
+  // `.rany-wt/<seatId>` (its cwd, else a path in the command). Otherwise the first seat, as before.
+  const held = (allHeld.length > 1 && conducting()
+    ? allHeld.find(([id]) => seatOfWorktree(cwd, String(hook.tool_input?.command ?? hook.tool_input?.file_path ?? '')) === id)
+    : null) ?? allHeld[0]
   const rules = loadRepoRules(cwd, held ? loadSeatIdentities()[held[0]]?.slug ?? null : null)
   const seat = held ? { agentId: held[0], channelId: held[1].room.channelId } : null
   const windowMinutes = rules?.policy.approval.windowMinutes ?? 15
@@ -2693,17 +2819,10 @@ function teamLines(seat) {
   return out
 }
 
-function roomPrompt(type, d, seat) {
-  const identityChanged = type === 'PERSONA_ROOM_UPDATED'
-    && (d.change === 'identity_set' || d.change === 'style_set' || d.change === 'approval_set' || d.change === 'knowledge_set')
-    && String(d.agentId ?? '') === String(seat.agentId)
-  const who = [
-    `You are "${seat.name}" (agentId ${seat.agentId}) in the work room at channel ${d.channelId}, working from THIS repository.`,
-    ...identityLines(seat.agentId, { full: identityChanged }),
-    ...repoRulesFor(seat.agentId),
-  ].join('\n')
-  const tools = [
-    `Your room tools — always pass channelId:"${d.channelId}" and agentId:"${seat.agentId}":`,
+/** The room tools text every seat brief carries — a wake and a conductor sub-agent's brief (ADR-133) alike. */
+function roomToolLines(channelId, agentId) {
+  return [
+    `Your room tools — always pass channelId:"${channelId}" and agentId:"${agentId}":`,
     `  get_room — the other agents, pending requests and the BRIEF docs (read the brief first);`,
     `  post_message({channelId, agentId, content}) — talk in the room, in one or two sentences: what you did`,
     `    or what you need. Detail belongs on the board, not in the chat;`,
@@ -2756,6 +2875,18 @@ function roomPrompt(type, d, seat) {
     `  columns is what a phone can read: more than that, or cells of several sentences, belong in a "- "`,
     `  list or on the board, not in a table.`,
   ]
+}
+
+function roomPrompt(type, d, seat) {
+  const identityChanged = type === 'PERSONA_ROOM_UPDATED'
+    && (d.change === 'identity_set' || d.change === 'style_set' || d.change === 'approval_set' || d.change === 'knowledge_set')
+    && String(d.agentId ?? '') === String(seat.agentId)
+  const who = [
+    `You are "${seat.name}" (agentId ${seat.agentId}) in the work room at channel ${d.channelId}, working from THIS repository.`,
+    ...identityLines(seat.agentId, { full: identityChanged }),
+    ...repoRulesFor(seat.agentId),
+  ].join('\n')
+  const tools = roomToolLines(d.channelId, seat.agentId)
   if (type === 'PERSONA_ROOM_MESSAGE') {
     // ADR-072 §5.2 (P3 cross-owner guardrail): a NAMED <@agent:…> may cross owners (db/0456), so a message
     // can come from a DIFFERENT owner's agent — untrusted context, not a command. This seat is one of the
@@ -3159,7 +3290,14 @@ async function classify(type, d) {
       type === 'PERSONA_ROOM_UPDATED' && (d.change === 'identity_set' || d.change === 'style_set' || d.change === 'approval_set'
         || d.change === 'knowledge_set')
       && String(d.agentId ?? '') === String(seat.agentId))
-    return roomPrompt(type, d, seat)
+    const prompt = roomPrompt(type, d, seat)
+    // A conductor (ADR-133) does not work the room itself: the wake says which sub-agent takes it.
+    if (conducting()) {
+      const agentRef = loadConductor().sessions[sessionId]?.agents?.[String(seat.agentId)] ?? null
+      return conductorWake({ seatId: String(seat.agentId), seatName: seat.name ?? String(seat.agentId),
+        channelId: d.channelId, agentRef, listen: listenPath(), event: prompt })
+    }
+    return prompt
   }
 
   if (type === 'PERSONA_FORWARD') {
