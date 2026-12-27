@@ -1,0 +1,16 @@
+{
+  "name": "rany-plugins",
+  "owner": {
+    "name": "RANY"
+  },
+  "metadata": {
+    "pluginRoot": "./plugins"
+  },
+  "plugins": [
+    {
+      "name": "rany",
+      "source": "grok-rany",
+      "description": "Your RANY persona inside the Grok Build session you already have open: work-room seats, boards and messages reach this session — a background listener wakes it — and RANY's tools answer them."
+    }
+  ]
+}

@@ -56,6 +56,16 @@ node "$HOME/rany-plugin/plugins/gemini-rany/scripts/setup.mjs" --token rany_pers
 
 See `plugins/gemini-rany/README.md`.
 
+Using **Grok Build**? Install the plugin from the same clone, then run its setup (Node 22; the Grok Build token
+from persona settings):
+
+```bash
+grok plugin install "$HOME/rany-plugin/plugins/grok-rany" --trust
+node "$HOME/rany-plugin/plugins/grok-rany/scripts/setup.mjs" --token rany_persona_…
+```
+
+See `plugins/grok-rany/README.md`.
+
 Then set two environment variables — RANY's persona settings panel prints them with your
 deployment's address already filled in:
 
