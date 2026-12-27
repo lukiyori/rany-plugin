@@ -29,7 +29,7 @@ both. So the installer does what a manifest would, in your Kimi config, inside m
 
 | Where | What |
 |---|---|
-| `~/.rany-plugin/kimi/` | `bridge.mjs` and `mcp-proxy.mjs`, at a path that does not move with the checkout |
+| `~/.rany-plugin/kimi/` | `bridge.mjs`, `mcp-proxy.mjs` and the bridge's local helpers (`repo-rules.mjs`, `redact.mjs`, `seat-knowledge.mjs`), at a path that does not move with the checkout |
 | `~/.kimi/mcp.json` | the `rany` MCP server — a stdio proxy that reads the token at start, so the token is never written into `mcp.json` |
 | `~/.kimi/config.toml` | four `[[hooks]]` inside `# >>> rany … # <<< rany`, and `[background] notification_tail_lines/chars` raised so a wake fits (Kimi's default tail is 20 lines / 3000 chars). A fresh config's empty `hooks = []` is removed (TOML allows `hooks` inline or as tables, not both). The edited file is parsed with Python's `tomllib` and restored if it would not load; the previous file is kept as `config.toml.rany-backup` |
 | `~/.kimi/skills/rany-*` | `/skill:rany-bind`, `/skill:rany-join`, `/skill:rany-rejoin`, `/skill:rany-home`, `/skill:rany-task`, `/skill:rany-reply` |
