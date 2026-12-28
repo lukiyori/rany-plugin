@@ -208,16 +208,35 @@ function saveSeatHistory(repos) {
   try { mkdirSync(HOME, { recursive: true }); writeFileSync(seatHistoryFile, JSON.stringify({ repos }, null, 2)) }
   catch { /* best effort */ }
 }
-function recordSeat(dir, agentId, seat) {
+function recordSeat(dir, agentId, seat, sid = null) {
   const repos = loadSeatHistory()
   const seats = repos[norm(dir)] ?? {}
+  const was = seats[String(agentId)]
   seats[String(agentId)] = {
     channelId: String(seat.channelId), guildId: seat.guildId ? String(seat.guildId) : null,
     name: seat.name ?? null, agent: AGENT, dir, lastJoined: new Date().toISOString(),
+    // The local sessions this seat was worked in, newest first: a resumed one takes the seat back by itself.
+    sessions: rememberSession(was?.sessions, sid),
   }
   repos[norm(dir)] = seats
   saveSeatHistory(repos)
 }
+const SEAT_SESSIONS_KEPT = 5
+function rememberSession(list, id) {
+  const kept = (Array.isArray(list) ? list : []).filter((x) => x?.id && String(x.id) !== String(id ?? ''))
+  if (!id) return kept.slice(0, SEAT_SESSIONS_KEPT)
+  return [{ id: String(id), ts: new Date().toISOString() }, ...kept].slice(0, SEAT_SESSIONS_KEPT)
+}
+
+/** A seat this machine remembers for this runtime, in whichever repository it was last worked: `{ dir, h }` or null. */
+function rememberedSeat(agentId) {
+  for (const seats of Object.values(loadSeatHistory())) {
+    const h = seats?.[String(agentId)]
+    if (h && h.agent === AGENT && h.dir) return { dir: h.dir, h }
+  }
+  return null
+}
+
 function forgetSeat(dir, agentId) {
   const repos = loadSeatHistory()
   const seats = repos[norm(dir)]
@@ -716,7 +735,7 @@ async function joinSeat({ code, dir, sessionId }) {
   try { saveBindings(boards) } catch (e) {
     return { ok: false, short: `RANY: joined the work room, but could not save the seat binding (${e?.message ?? e}).` }
   }
-  recordSeat(dir, seat.agentId, seat)
+  recordSeat(dir, seat.agentId, seat, sessionId)
   saveSeatIdentity(seat.agentId, seat.identity ?? null) // the seat's role brief (ADR-055)
   noteSession(dir, sessionId)
   const s = { dir, sessionId }
@@ -764,7 +783,7 @@ async function reattachSeat({ agentId, h, dir, sessionId }) {
   const boards = loadBindings()
   boards[seat.agentId] = bindingFor(dir, sessionId, { room: { channelId: seat.channelId, guildId: seat.guildId, name: seat.name, invite: null } })
   try { saveBindings(boards) } catch (e) { return `RANY: took back the seat, but could not save the binding (${e?.message ?? e}).` }
-  recordSeat(dir, seat.agentId, seat)
+  recordSeat(dir, seat.agentId, seat, sessionId)
   saveSeatIdentity(seat.agentId, seat.identity ?? null) // the seat's role brief (ADR-055)
   noteSession(dir, sessionId)
   const s = { dir, sessionId }
@@ -788,7 +807,10 @@ async function reattachRememberedSeats({ dir, sessionId, deliberate = false }) {
       lines.push(`RANY: seat "${h?.name ?? id}" in work room ${h?.channelId ?? '?'} is held by another open Grok session of this repo; /rany-rejoin ${id} moves it here.`)
       continue
     }
-    if (!deliberate && !config.seats.autoReattach) { offer.push([id, h]); continue }
+    // The conversation this seat was LAST worked in, resumed: that is the deliberate act, no rejoin needed (the
+    // owner, 2026-12-28: "claude resume xxx yapınca açıldığında rejoin'de olmalı otomatik … codex vs hepsi için geçerli").
+    const resumed = Array.isArray(h?.sessions) && String(h.sessions[0]?.id ?? '') === String(sessionId)
+    if (!deliberate && !config.seats.autoReattach && !resumed) { offer.push([id, h]); continue }
     lines.push(await reattachSeat({ agentId: id, h, dir, sessionId }))
   }
   // Named, not taken (ADR-068). One compact block, not the full identity brief a taken seat prints.
@@ -1242,7 +1264,19 @@ async function route(type, d) {
     if (config.wake.rooms === false) return null
     const from = String(d.fromAgentId ?? '')
     const code = String(d.code ?? '')
-    const owner = /^[0-9]+$/.test(from) && /^[A-Za-z0-9]{8,64}$/.test(code) ? ownerOf(claimedBy(from)) : null
+    const valid = /^[0-9]+$/.test(from) && /^[A-Za-z0-9]{8,64}$/.test(code)
+    let owner = valid ? ownerOf(claimedBy(from)) : null
+    let back = null
+    // Its session was closed and reopened, so nobody holds the seat: take it back into the seat's newest session
+    // first (where its conversation is), then join the new room there.
+    if (valid && !owner?.sessionId) {
+      const r0 = rememberedSeat(from)
+      const sid = r0?.h?.sessions?.[0]?.id
+      if (r0 && sid && !heldByAnotherLiveSession(from, String(sid))) {
+        owner = { dir: r0.dir, sessionId: String(sid) }
+        back = await reattachSeat({ agentId: from, h: r0.h, dir: r0.dir, sessionId: owner.sessionId })
+      }
+    }
     if (!owner?.sessionId) {
       logRoute(type, { channelId: d.channelId, agentId: from }, 'skip (that seat is not held here)')
       return null
@@ -1254,7 +1288,7 @@ async function route(type, d) {
       + ` and THIS session took that seat by itself — no link needed. It keeps its first room as well: every wake from now on`
       + ` names the seat (agentId) and room it is for, so answer each room with ITS channelId and agentId. Tell the owner in`
       + ` ONE line in the new room that you are there.`
-    return { ...owner, title: 'RANY: sent into another work room', text: [intro, joined].join('\n') }
+    return { ...owner, title: 'RANY: sent into another work room', text: [intro, ...(back ? [back] : []), joined].join('\n') }
   }
 
   if (type === 'PERSONA_ROOM_MESSAGE' || type === 'PERSONA_ROOM_UPDATED' || type === 'PERSONA_ROOM_DECISION'

@@ -242,6 +242,15 @@ function rememberSession(list, id) {
   if (!id) return kept.slice(0, SEAT_SESSIONS_KEPT)
   return [{ id: String(id), ts: new Date().toISOString() }, ...kept].slice(0, SEAT_SESSIONS_KEPT)
 }
+/** A seat this machine remembers for Codex, in whichever repository it was last worked: `{ dir, h }` or null. */
+function rememberedSeat(agentId) {
+  for (const seats of Object.values(loadSeatHistory())) {
+    const h = seats?.[String(agentId)]
+    if (h && h.agent === 'codex' && h.dir) return { dir: h.dir, h }
+  }
+  return null
+}
+
 function forgetSeat(dir, agentId) {
   const repos = loadSeatHistory()
   const seats = repos[norm(dir)]
@@ -1774,7 +1783,19 @@ async function route(type, d) {
     if (config.wake.rooms === false) return null
     const from = String(d.fromAgentId ?? '')
     const code = String(d.code ?? '')
-    const owner = /^[0-9]+$/.test(from) && /^[A-Za-z0-9]{8,64}$/.test(code) ? ownerOf(claimedBy(from)) : null
+    const valid = /^[0-9]+$/.test(from) && /^[A-Za-z0-9]{8,64}$/.test(code)
+    let owner = valid ? ownerOf(claimedBy(from)) : null
+    let back = null
+    // Its thread was closed, so nobody holds the seat: take it back into the seat's newest thread (a closed thread
+    // keeps its queue), then join the new room there.
+    if (valid && !owner?.threadId) {
+      const r0 = rememberedSeat(from)
+      const tid = r0?.h?.sessions?.[0]?.id
+      if (r0 && tid && !heldByAnotherLiveThread(from, String(tid))) {
+        owner = { dir: r0.dir, threadId: String(tid) }
+        back = await reattachSeat({ agentId: from, h: r0.h, dir: r0.dir, threadId: owner.threadId })
+      }
+    }
     if (!owner?.threadId) {
       logRoute(type, { channelId: d.channelId, agentId: from }, 'skip (that seat is not held here)')
       return null
@@ -1785,7 +1806,7 @@ async function route(type, d) {
       + ` and THIS thread took that seat by itself — no link needed. It keeps its first room as well: every wake from now on`
       + ` names the seat (agentId) and room it is for, so answer each room with ITS channelId and agentId. Tell the owner in`
       + ` ONE line in the new room that you are there.`
-    return { dir: owner.dir, threadId: owner.threadId, text: [intro, joined].join('\n') }
+    return { dir: owner.dir, threadId: owner.threadId, text: [intro, ...(back ? [back] : []), joined].join('\n') }
   }
 
   // Work rooms (ADR-046): each event names the seats' BOARDS; the thread that bound one of them wakes.

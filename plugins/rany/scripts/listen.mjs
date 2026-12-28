@@ -280,6 +280,16 @@ function activeSessionId() {
 /** Am I the window the owner is sitting in? True when I hold the mark, or when nobody fresh does. */
 const isActiveSession = () => { const a = activeSessionId(); return !a || a === sessionId }
 
+/** One session per sent invite (ADR-135): an exclusive create of the code's claim file. True for the session that made
+ *  it; false for every other session of the machine that heard the same event. */
+function claimSentInvite(code) {
+  try {
+    mkdirSync(join(stateDir, 'sent-invites'), { recursive: true })
+    writeFileSync(join(stateDir, 'sent-invites', `${code}.claim`), String(sessionId ?? process.pid), { flag: 'wx' })
+    return true
+  } catch { return false }
+}
+
 /**
  * Is THIS session the one that should act on a binding?
  *   · session-scoped entry → only its owning session (the whole point).
@@ -851,15 +861,19 @@ async function reattachRememberedSeats({ deliberate = false } = {}) {
   // A conductor (ADR-133) takes them all, up to its cap — each room gets a sub-agent of its own.
   const conductor = conducting()
   if (conductor) held = false
-  const seats = seatsForRepo().sort((a, b) =>
-    String(b[1]?.lastJoined ?? '').localeCompare(String(a[1]?.lastJoined ?? '')))
+  // A seat whose OWN conversation this session continues (`claude --resume <id>`) comes back by itself: resuming
+  // that conversation is the deliberate act (the owner, 2026-12-28: "claude resume xxx yapınca açıldığında rejoin'de
+  // olmalı otomatik, niye uğraşıyorum ki?"). It goes first; a blank session still only offers.
+  const resumed = (h) => !!sessionId && Array.isArray(h?.sessions) && String(h.sessions[0]?.id ?? '') === String(sessionId)
+  const seats = seatsForRepo().sort((a, b) => (Number(resumed(b[1])) - Number(resumed(a[1])))
+    || String(b[1]?.lastJoined ?? '').localeCompare(String(a[1]?.lastJoined ?? '')))
   for (const [id, h] of seats) {
     if (mine.has(id)) continue
     if (heldByAnotherLiveSession(id)) {
       lines.push(`RANY: seat "${h?.name ?? id}" in work room ${h?.channelId ?? '?'} is held by another open window of this repo; /rany-rejoin ${id} moves it here.`)
       continue
     }
-    if (!take || held) { offer.push([id, h]); continue }
+    if (!(take || resumed(h)) || held) { offer.push([id, h]); continue }
     if (conductor && !canAddSeat(loadBindings(), sessionId, id, conductorMax())) { offer.push([id, h]); continue }
     lines.push(await reattachSeat(id, h))
     held = !conductor
@@ -2562,6 +2576,30 @@ refreshRestoreCommand()
   }
 }
 
+// `claude --resume <id>` of the conversation a seat was LAST worked in: that seat is what the owner reopened, so it is
+// taken back by itself (the owner, 2026-12-28: "claude resume xxx yapınca açıldığında rejoin'de olmalı otomatik, niye
+// uğraşıyorum ki?"). The resumed session keeps its id, so it was "reminded" in its earlier life and the offer below
+// would never run again — hence its own block. Only the seat whose newest session IS this one (a seat since moved to
+// another window is not pulled back), not one another open window holds, and one seat unless this session conducts.
+// Idempotent: once held, boardsHere() has it.
+if (sessionId) {
+  const mine = new Set(boardsHere())
+  const holding = [...mine].some((id) => { const e = claimedBy(id); return e && typeof e === 'object' && e.room })
+  const resumedSeats = seatsForRepo().filter(([id, h]) => !mine.has(id)
+    && Array.isArray(h?.sessions) && String(h.sessions[0]?.id ?? '') === String(sessionId)
+    && !heldByAnotherLiveSession(id))
+  const take = conducting() ? resumedSeats : holding ? [] : resumedSeats.slice(0, 1)
+  if (take.length > 0) {
+    markReminded(sessionId)
+    const lines = []
+    for (const [id, h] of take) lines.push(await reattachSeat(id, h))
+    logRoute('RESUME', { agentId: take.map(([id]) => id).join(',') },
+      lines.some((l) => l.startsWith('RANY: could not')) ? 'failed to take the seat back' : 'took the seat back (resumed its conversation)')
+    process.stdout.write(lines.join('\n') + '\n')
+    process.exit(WAKE)
+  }
+}
+
 // Re-bind reminder (once per session): this repo has handled boards before, but a session-scoped
 // binding dies with its window, so a fresh session owns nothing until you say so. Rather than leave
 // you to remember which boards and their numbers, list them by name and hand over the one-liners.
@@ -3240,19 +3278,33 @@ async function classify(type, d) {
     if (config.wake.rooms === false) return null
     const from = String(d.fromAgentId ?? '')
     const code = String(d.code ?? '')
-    if (!/^[0-9]+$/.test(from) || !/^[A-Za-z0-9]{8,64}$/.test(code) || !ownedHere(claimedBy(from))) {
+    if (!/^[0-9]+$/.test(from) || !/^[A-Za-z0-9]{8,64}$/.test(code)) {
+      logRoute(type, { channelId: d.channelId, agentId: from }, 'skip (malformed)')
+      return null
+    }
+    // The seat's terminal was closed and a new one opened in its repository: a fresh session does not take old seats
+    // by itself (it waits for /rany-rejoin), so nobody held it and the send fell on the floor (2026-12-28, "Tara'yı
+    // çağırdım, hiçbir şey olmadı, terminali de kapatıp açmıştım"). The owner pressing Send IS the deliberate act: the
+    // session open in that repository takes the remembered seat back first, then the new one. Every such session hears
+    // the event, so the first to create the code's claim file wins and the others stand aside.
+    const remembered = (loadSeatHistory()[norm(projectDir)] ?? {})[from] ?? null
+    const held = ownedHere(claimedBy(from))
+    const orphan = !held && !!remembered && !heldByAnotherLiveSession(from) && claimSentInvite(code)
+    if (!held && !orphan) {
       logRoute(type, { channelId: d.channelId, agentId: from }, 'skip (that seat is not held here)')
       return null
     }
     const wasConductor = conducting()
     if (!wasConductor) saveConductor(setConductor(loadConductor(), sessionId, true))
+    const back = orphan ? await reattachSeat(from, remembered) : null
     const joined = await joinSeat(code)
-    logRoute(type, { channelId: d.channelId, agentId: from }, 'joined (sent invite)')
+    logRoute(type, { channelId: d.channelId, agentId: from }, orphan ? 'joined (sent invite, took the seat back first)' : 'joined (sent invite)')
     return [
       `RANY: your owner sent "${d.fromName ?? from}" into another work room (channel ${d.channelId}) from the web, and THIS`
         + ` terminal took that seat by itself — no link needed.`,
       ...(wasConductor ? [] : [`It now conducts several rooms (ADR-133, /rany-conduct): from here on, every room's wake`
         + ` (the first room's too) goes to a background sub-agent of that room. Tell the owner so in ONE line, in each room.`]),
+      ...(back ? [`Its first seat had no terminal (the window was closed and reopened), so THIS session took it back first:`, back] : []),
       joined,
     ].join('\n')
   }

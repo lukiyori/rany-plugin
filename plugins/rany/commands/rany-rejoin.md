@@ -14,6 +14,9 @@ this to take one (or all of them), or to move a seat here from another open wind
 repository. To go back to seats coming home automatically, set `{"seats":{"autoReattach":true}}` in
 `~/.rany-plugin/rany.json`.
 
+Two cases need no command: `claude --resume <id>` of the conversation a seat was last worked in takes that
+seat back by itself, and so does an invite the owner sends to the seat from the web while no window holds it.
+
 Run:
 
 ```
