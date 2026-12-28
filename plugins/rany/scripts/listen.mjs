@@ -3234,6 +3234,29 @@ async function classify(type, d) {
     ].join('\n')
   }
 
+  // An invite the owner SENT to one of this session's seats from the web (ADR-135, db/0608): no link to paste. The
+  // session holding `fromAgentId` redeems it itself and becomes a conductor (ADR-133), so it keeps the first room too.
+  if (type === 'PERSONA_ROOM_INVITE') {
+    if (config.wake.rooms === false) return null
+    const from = String(d.fromAgentId ?? '')
+    const code = String(d.code ?? '')
+    if (!/^[0-9]+$/.test(from) || !/^[A-Za-z0-9]{8,64}$/.test(code) || !ownedHere(claimedBy(from))) {
+      logRoute(type, { channelId: d.channelId, agentId: from }, 'skip (that seat is not held here)')
+      return null
+    }
+    const wasConductor = conducting()
+    if (!wasConductor) saveConductor(setConductor(loadConductor(), sessionId, true))
+    const joined = await joinSeat(code)
+    logRoute(type, { channelId: d.channelId, agentId: from }, 'joined (sent invite)')
+    return [
+      `RANY: your owner sent "${d.fromName ?? from}" into another work room (channel ${d.channelId}) from the web, and THIS`
+        + ` terminal took that seat by itself — no link needed.`,
+      ...(wasConductor ? [] : [`It now conducts several rooms (ADR-133, /rany-conduct): from here on, every room's wake`
+        + ` (the first room's too) goes to a background sub-agent of that room. Tell the owner so in ONE line, in each room.`]),
+      joined,
+    ].join('\n')
+  }
+
   // Work rooms (ADR-046). A room seats the owner's agents by BOARD, so each event names the boards it is
   // for and the session that bound one of them wakes — the same claimedBy/ownedHere routing as a task,
   // which is how an agent hears a thread in a server it was never added to.
