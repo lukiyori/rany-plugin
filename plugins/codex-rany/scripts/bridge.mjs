@@ -1767,6 +1767,27 @@ async function route(type, d) {
   // answer is posted straight into that conversation under the persona's name. Routed by BOARD first
   // — the server picks the board bound in the guild the question came from — so it lands in the
   // thread that owns that project rather than whichever one was last used.
+  // An invite the owner SENT to one of this daemon's seats from the web (ADR-135, db/0608): no link to paste. The
+  // thread holding `fromAgentId` takes the new seat too and keeps the first one, so one thread sits in both rooms
+  // and each wake names the seat it is for.
+  if (type === 'PERSONA_ROOM_INVITE') {
+    if (config.wake.rooms === false) return null
+    const from = String(d.fromAgentId ?? '')
+    const code = String(d.code ?? '')
+    const owner = /^[0-9]+$/.test(from) && /^[A-Za-z0-9]{8,64}$/.test(code) ? ownerOf(claimedBy(from)) : null
+    if (!owner?.threadId) {
+      logRoute(type, { channelId: d.channelId, agentId: from }, 'skip (that seat is not held here)')
+      return null
+    }
+    const joined = await joinSeat({ code, dir: owner.dir, threadId: owner.threadId })
+    logRoute(type, { channelId: d.channelId, agentId: from }, joined.startsWith('RANY: could not') ? `failed (${joined})` : 'joined (sent invite)')
+    const intro = `RANY: your owner sent "${d.fromName ?? from}" into another work room (channel ${d.channelId}) from the web,`
+      + ` and THIS thread took that seat by itself — no link needed. It keeps its first room as well: every wake from now on`
+      + ` names the seat (agentId) and room it is for, so answer each room with ITS channelId and agentId. Tell the owner in`
+      + ` ONE line in the new room that you are there.`
+    return { dir: owner.dir, threadId: owner.threadId, text: [intro, joined].join('\n') }
+  }
+
   // Work rooms (ADR-046): each event names the seats' BOARDS; the thread that bound one of them wakes.
   if (type === 'PERSONA_ROOM_MESSAGE' || type === 'PERSONA_ROOM_UPDATED' || type === 'PERSONA_ROOM_DECISION'
     || type === 'PERSONA_ROOM_ANSWER') {

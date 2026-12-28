@@ -1235,6 +1235,28 @@ async function route(type, d) {
     }
   }
 
+  // An invite the owner SENT to one of this daemon's seats from the web (ADR-135, db/0608): no link to paste. The
+  // session holding `fromAgentId` takes the new seat too and keeps the first one, so one session sits in both rooms
+  // and each wake names the seat it is for.
+  if (type === 'PERSONA_ROOM_INVITE') {
+    if (config.wake.rooms === false) return null
+    const from = String(d.fromAgentId ?? '')
+    const code = String(d.code ?? '')
+    const owner = /^[0-9]+$/.test(from) && /^[A-Za-z0-9]{8,64}$/.test(code) ? ownerOf(claimedBy(from)) : null
+    if (!owner?.sessionId) {
+      logRoute(type, { channelId: d.channelId, agentId: from }, 'skip (that seat is not held here)')
+      return null
+    }
+    const r = await joinSeat({ code, dir: owner.dir, sessionId: owner.sessionId })
+    logRoute(type, { channelId: d.channelId, agentId: from }, r.ok ? 'joined (sent invite)' : `failed (${r.short})`)
+    const joined = r.ok ? r.brief : r.short
+    const intro = `RANY: your owner sent "${d.fromName ?? from}" into another work room (channel ${d.channelId}) from the web,`
+      + ` and THIS session took that seat by itself — no link needed. It keeps its first room as well: every wake from now on`
+      + ` names the seat (agentId) and room it is for, so answer each room with ITS channelId and agentId. Tell the owner in`
+      + ` ONE line in the new room that you are there.`
+    return { ...owner, title: 'RANY: sent into another work room', text: [intro, joined].join('\n') }
+  }
+
   if (type === 'PERSONA_ROOM_MESSAGE' || type === 'PERSONA_ROOM_UPDATED' || type === 'PERSONA_ROOM_DECISION'
     || type === 'PERSONA_ROOM_ANSWER') {
     if (config.wake.rooms === false) return null
