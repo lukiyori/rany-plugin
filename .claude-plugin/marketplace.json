@@ -10,6 +10,7 @@
     {
       "name": "rany",
       "source": "rany",
+      "author": { "name": "RANY", "url": "https://www.rany.work" },
       "description": "Your RANY persona inside the Claude Code session you already have open: RANY wakes the session when a task is assigned to your persona or someone addresses it, and Claude answers with your repo in context."
     }
   ]
