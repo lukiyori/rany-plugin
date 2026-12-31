@@ -203,6 +203,17 @@ async function reportSeatModel(agentId, model) {
   if (res?.ok) try { mkdirSync(stateDir, { recursive: true }); writeFileSync(file, model) } catch { /* resend */ }
 }
 
+/** Tell the room which plugin version a seat runs (db/0617), the same once-per-change way as the model: the card
+ *  shows it, so an agent left on old code is visible (owner, 2026-12-31: "agentlarin hangi plugin versiyonunu
+ *  calistirginida gorelim"). A server older than the route answers 404 and the next call tries again. */
+async function reportSeatRuntime(agentId) {
+  if (!VERSION || VERSION === '?') return
+  const file = join(stateDir, `runtime-${agentId}`)
+  try { if (readFileSync(file, 'utf8') === VERSION) return } catch { /* never sent */ }
+  const res = await postJson(`/personas/@self/rooms/${agentId}/runtime`, { version: VERSION }, 3000)
+  if (res?.ok) try { mkdirSync(stateDir, { recursive: true }); writeFileSync(file, VERSION) } catch { /* resend */ }
+}
+
 /** Where Claude Code writes this session's transcript: <config>/projects/<dir with every non-alphanumeric
  *  character as '-'>/<session>.jsonl. Null when it is not there (yet). */
 function transcriptPathOf(sid = sessionId) {
@@ -2343,6 +2354,7 @@ if (process.argv.includes('--beat')) {
     const model = transcript ? transcriptModel(transcript) : null
     await Promise.all(seats.flatMap((id) => [
       model ? reportSeatModel(id, model) : null,
+      reportSeatRuntime(id),
       line ? postJson(`/personas/@self/rooms/${id}/activity`, { lines: [{ kind: 'tool', text: line }] }, 4000) : null,
       crumb ? postJson(`/personas/@self/rooms/${id}/log`, crumb, 4000) : null,
     ]))

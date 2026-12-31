@@ -193,6 +193,13 @@ Normally from the published mirror — it holds this directory and nothing else:
 /plugin install rany@rany-plugins
 ```
 
+Then turn on the marketplace's auto-update (`/plugin` → Marketplaces → rany-plugins → Enable auto-update). It
+is off by default for a marketplace like this one, and without it the machine never learns of a newer version:
+`claude plugin update` and the Update button both read the local copy of the marketplace, which stays as it was
+on the day you added it. The one-line installer turns it on for you, through `extraKnownMarketplaces` in
+`~/.claude/settings.json`. By hand, refresh first and update second:
+`claude plugin marketplace update rany-plugins`, then `claude plugin update rany@rany-plugins`.
+
 From a RANY checkout you already have, which is what you want while changing the plugin itself —
 nothing is cloned or duplicated:
 

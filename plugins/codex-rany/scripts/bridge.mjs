@@ -1602,6 +1602,11 @@ async function pumpTail(agentId, t) {
         const res = await postJson(`/personas/@self/rooms/${agentId}/model`, { model: t.model }, 3000)
         if (res?.ok) t.sentModel = t.model
       }
+      // The bridge's own version (db/0617), once per seat per daemon, so the card shows a seat on an old bridge.
+      if (!t.sentRuntime) {
+        const res = await postJson(`/personas/@self/rooms/${agentId}/runtime`, { version: VERSION }, 3000)
+        if (res?.ok) t.sentRuntime = true
+      }
       if (out.length) {
         const chunks = []
         if (!t.attached) { chunks.push({ t: 's', d: 'attach' }); t.attached = true }
