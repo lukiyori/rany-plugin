@@ -3,7 +3,7 @@
  * RANY Git (ADR-140): this AI clones, pushes and opens pull requests on RANY's Git server as itself. Nobody types a
  * password or a token.
  *
- *   node git.mjs setup            # session start: when RANY let this AI into a repository, teach Git to ask this file
+ *   node git.mjs setup            # session start: when this AI's owner uses RANY Git, teach Git to ask this file
  *   node git.mjs list             # the repositories it may use
  *   node git.mjs pr "Title"       # a pull request for the branch that is checked out [--body text] [--base main]
  *   node git.mjs credential get   # what Git itself runs
@@ -11,6 +11,8 @@
  * `setup` copies this file to ~/.rany-plugin/git.mjs (a plugin's own folder changes with every version) and sets it as
  * the helper for RANY's Git address only, in the user's Git config. Each Git command then gets its own access token
  * from RANY, for one repository, ending within the hour. It is handed to Git and never printed for the AI or stored.
+ *
+ * A repository the AI was not let into yet: RANY asks a person, and this waits a moment for the answer.
  *
  * A PERSON's own Git on the same computer must stay theirs, so outside an AI's session the helper steps aside and asks
  * whatever helper they had before.
@@ -68,13 +70,25 @@ async function call(method, path, body, ms = 20_000) {
 export const parse = (text) => Object.fromEntries(text.split(/\r?\n/).filter((l) => l.includes('='))
   .map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]))
 
-export function refusal(status) {
+export function refusal(status, error) {
+  if (error === 'waiting') return 'RANY: a person has to let this AI into that repository first. They were asked: a card in the owner\'s chat '
+    + 'with their AI in RANY, or Marketplace, Git + CI under the repository. Tell your owner, and run the same command again once it is approved.'
+  if (error === 'refused') return 'RANY: this AI was refused that repository or taken out of it. Somebody who manages the server can let it in: '
+    + 'Marketplace, Git + CI, under the repository. Do not keep trying.'
   switch (status) {
     case 401: return 'RANY: this AI has no valid RANY token here (RANY_PERSONA_TOKEN).'
-    case 403: case 404: return 'RANY: this AI was not let into that repository. Somebody who manages the server can do it in RANY: '
-      + 'Marketplace, Git + CI, "AIs" under the repository.'
+    case 403: case 404: return 'RANY: this AI cannot use that repository: it is not there, or its owner has no access to it either.'
     case 0: return 'RANY could not be reached. In a sandbox without network, run this Git command with network access.'
     default: return `RANY gave no access to the repository (${status}). Try again in a moment.`
+  }
+}
+
+/** Access to one repository. When a person has to decide first, waits for them as long as a command usually may. */
+async function access(path, wait = Number(process.env.RANY_GIT_WAIT ?? 80)) {
+  for (const until = Date.now() + wait * 1000; ;) {
+    const r = await call('POST', '/git/agent/credential', { path })
+    if (r.body?.error !== 'waiting' || Date.now() >= until) return r
+    await new Promise((done) => setTimeout(done, Math.min(5000, wait * 1000)))
   }
 }
 
@@ -97,9 +111,9 @@ async function credential(op) {
   if (!['get', 'store', 'erase'].includes(op)) return
   if (!inAgent()) return stepAside(op, asked)
   if (op !== 'get') return // one token per command: nothing to keep, nothing to forget
-  const r = await call('POST', '/git/agent/credential', { path: asked.path })
+  const r = await access(asked.path)
   if (r.status !== 200 || r.body.origin !== `${asked.protocol}://${asked.host}`) {
-    process.stderr.write(`${refusal(r.status === 200 ? 404 : r.status)}\n`)
+    process.stderr.write(`${refusal(r.status === 200 ? 404 : r.status, r.body?.error)}\n`)
     process.stdout.write('quit=1\n') // or Git would ask for a password in a window nobody looks at
     return
   }
@@ -125,7 +139,9 @@ function teach(origin) {
 
 export function brief(mine) {
   return [
-    `RANY Git: you may use ${mine.repos.map((r) => `${r.cloneUrl} (${r.level === 'write' ? 'read and write' : 'read only'})`).join(', ')}.`,
+    mine.repos.length ? `RANY Git (${mine.origin}): you may use ${mine.repos.map((r) => `${r.cloneUrl} (${r.level === 'write' ? 'read and write' : 'read only'})`).join(', ')}.`
+      : `RANY Git (${mine.origin}): you were not let into a repository yet.`,
+    'For another repository there, just run the Git command: RANY asks a person, and an approval lasts.',
     'Plain git clone, fetch and push work in this session: RANY signs you in. Never ask anybody for a password or token for it.',
     `Commit there as yourself: git -c user.name="<your name in the room>" -c user.email=${mine.email} commit …`,
     'Work on your own branch. The main branch takes no push from you; open a pull request with '
@@ -135,8 +151,8 @@ export function brief(mine) {
 
 async function setup(quiet) {
   const r = await call('GET', '/git/agent', null, 5000)
-  if (r.status !== 200 || !r.body?.repos?.length) {
-    if (!quiet) process.stdout.write(`${r.status === 200 ? refusal(403) : refusal(r.status)}\n`)
+  if (r.status !== 200 || !(r.body?.repos?.length || r.body?.mayAsk)) {
+    if (!quiet) process.stdout.write(`${r.status === 200 ? 'RANY: the owner of this AI uses no repository on RANY yet.' : refusal(r.status)}\n`)
     return
   }
   const text = teach(r.body.origin) ? brief(r.body)
@@ -152,8 +168,8 @@ async function pullRequest(argv) {
   let url
   try { url = new URL((git(['remote', 'get-url', 'origin']).stdout ?? '').trim()) } catch { /* said below */ }
   if (!title || !head || !url) { process.stdout.write('Use it in the checkout, on your branch: git.mjs pr "Title" [--body text] [--base main]\n'); return 1 }
-  const c = await call('POST', '/git/agent/credential', { path: url.pathname })
-  if (c.status !== 200 || c.body.origin !== url.origin) { process.stdout.write(`${refusal(c.status === 200 ? 404 : c.status)}\n`); return 1 }
+  const c = await access(url.pathname)
+  if (c.status !== 200 || c.body.origin !== url.origin) { process.stdout.write(`${refusal(c.status === 200 ? 404 : c.status, c.body?.error)}\n`); return 1 }
   const api = `${url.origin}/api/v1/repos${url.pathname.replace(/\.git$/, '')}`
   const headers = { authorization: `token ${c.body.password}`, 'content-type': 'application/json' }
   const ask = (path, init) => fetch(`${api}${path}`, { ...init, headers, signal: AbortSignal.timeout(20_000) })

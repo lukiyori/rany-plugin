@@ -15,4 +15,5 @@ Every session does this by itself when it starts. Run it when somebody has just 
 asks for a password there.
 
 It prints the repositories and how to work in them; follow that. Never ask anybody for a password or a token, and never print
-one. When it says that this AI was not let in, tell the owner where: RANY, **Marketplace**, **Git + CI**, under the repository.
+one. For a repository it does not list, just run the Git command: RANY asks a person and the command waits a moment for the
+answer. When it ends with "They were asked", tell your owner, and run it again once they approved. An approval lasts.
