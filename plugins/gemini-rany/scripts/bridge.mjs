@@ -1112,8 +1112,10 @@ async function route(type, d) {
 
   if (type === 'PERSONA_WORKFLOW') {
     if (config.wake.workflows === false) return null
-    const owner = ownerOf(claimedBy(d.guildId)) ?? await homeTarget()
-    if (!owner) { logRoute('PERSONA_WORKFLOW', { guildId: d.guildId, stepId: d.stepId }, 'skip (guild unclaimed, no live Gemini home)'); return null }
+    // Sent to ONE work-room seat (ADR-145 part 3): only the thread holding that seat takes it.
+    const seatId = d.agentId ? String(d.agentId) : ''
+    const owner = seatId ? ownerOf(claimedBy(seatId)) : ownerOf(claimedBy(d.guildId)) ?? await homeTarget()
+    if (!owner) { logRoute('PERSONA_WORKFLOW', { guildId: d.guildId, stepId: d.stepId, agentId: seatId || undefined }, seatId ? 'skip (seat not held here)' : 'skip (guild unclaimed, no live Gemini home)'); return null }
     const msgs = Array.isArray(d.messages) ? d.messages : []
     return {
       ...owner, title: `RANY: workflow step`,

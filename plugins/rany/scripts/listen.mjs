@@ -3207,13 +3207,20 @@ async function classify(type, d) {
   if (type === 'PERSONA_WORKFLOW') {
     if (!config.wake.workflows) return null
     const guildId = String(d.guildId ?? '')
-    const owner = claimedBy(guildId)
+    // Sent to ONE work-room seat (ADR-145 part 3): only the session holding that seat takes it, wherever the
+    // guild is claimed; a seat held nowhere lets the step time out, which the run shows.
+    const seatId = d.agentId ? String(d.agentId) : ''
+    if (seatId && !ownedHere(claimedBy(seatId))) {
+      logRoute('PERSONA_WORKFLOW', { guildId, stepId: d.stepId, agentId: seatId }, 'skip (seat not held here)')
+      return null
+    }
+    const owner = seatId ? null : claimedBy(guildId)
     if (owner && !ownedHere(owner)) {
       const why = entrySession(owner) ? `skip (bound to session ${entrySession(owner)})` : `skip (owned by ${entryDir(owner)})`
       logRoute('PERSONA_WORKFLOW', { guildId, stepId: d.stepId }, why)
       return null
     }
-    if (!owner && !(await homeIsHere())) {
+    if (!seatId && !owner && !(await homeIsHere())) {
       logRoute('PERSONA_WORKFLOW', { guildId, stepId: d.stepId }, 'skip (guild unclaimed, not the persona home)')
       return null
     }
@@ -3223,15 +3230,19 @@ async function classify(type, d) {
       ? ['', 'Recent messages of the channel this step is about:',
          ...msgs.map((m) => `  [${m.createdAt ?? ''}] user ${m.authorId ?? '?'}: ${m.content ?? ''}`)]
       : []
+    const outs = Array.isArray(d.outputs) ? d.outputs : []
     return [
-      `RANY: the workflow "${d.workflowName ?? d.workflowId}" in guild ${guildId} is running a step through your persona.`,
+      `RANY: the workflow "${d.workflowName ?? d.workflowId}" in guild ${guildId} is running a step through ${seatId
+        ? `your work-room seat "${d.agentName ?? seatId}" (agentId ${seatId}) — it was sent to this seat by name`
+        : 'your persona'}.`,
       `  step ${d.stepId} (run ${d.runId}) — answer within ${d.timeoutMinutes ?? 30} minutes or the run fails.`,
       `  Prompt:`,
       `  ${String(d.prompt ?? '').split('\n').join('\n  ')}`,
       ...context,
       ``,
       `Do what the prompt asks (in this project when it concerns the code), then send ONLY the requested`,
-      `content with complete_workflow_step({stepId:"${d.stepId}", output:"…"}). The output may be posted to a`,
+      `content with complete_workflow_step({stepId:"${d.stepId}", output:"…"${outs.length
+        ? `, outputs:{${outs.map((o) => `${o.name}: <${o.type}>`).join(', ')}}` : ''}}). The output may be posted to a`,
       `channel, written into a task or fed to later steps by the workflow — no preamble, no sign-off.`,
       `Do not post_message on your own for this step unless the prompt explicitly asks you to.`,
       ``,

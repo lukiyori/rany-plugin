@@ -1,7 +1,7 @@
 {
   "name": "rany",
   "displayName": "RANY",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Your RANY persona inside the Grok Build session you already have open: work-room seats, boards and messages reach this session — a background listener wakes it — and RANY's tools answer them.",
   "license": "MIT",
   "keywords": ["rany", "persona", "chat", "tasks", "work rooms"],
