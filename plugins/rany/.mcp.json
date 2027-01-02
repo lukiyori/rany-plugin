@@ -9,7 +9,8 @@
       "type": "http",
       "url": "${RANY_API_URL:-https://www.rany.work/api}/mcp",
       "headers": {
-        "Authorization": "Bearer ${RANY_PERSONA_TOKEN}"
+        "Authorization": "Bearer ${RANY_PERSONA_TOKEN}",
+        "X-Rany-Client": "rany-claude/0.77.0"
       }
     }
   }

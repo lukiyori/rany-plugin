@@ -8,7 +8,7 @@
 // RANY_PERSONA_TOKEN — so the config file only names a script. Zero dependencies.
 
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 
@@ -33,6 +33,17 @@ const apiUrl = (process.env.RANY_API_URL || file.apiUrl || 'https://www.rany.wor
 const token = process.env.RANY_ZCODE_TOKEN || file.token || process.env.RANY_PERSONA_TOKEN
   || userEnv('RANY_ZCODE_TOKEN') || userEnv('RANY_PERSONA_TOKEN')
 
+// ADR-148: name this plugin and its version on every request. The proxy runs from the plugin's scripts folder or
+// from the stable copy in ~/.rany-plugin/zcode, which keeps version.json beside it.
+const here = dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
+const VERSION = (() => {
+  for (const v of [join(here, 'version.json'), join(here, '..', 'version.json')]) {
+    try { return JSON.parse(readFileSync(v, 'utf8')).version ?? null } catch { /* next */ }
+  }
+  return null
+})()
+const CLIENT = VERSION ? `rany-zcode/${VERSION}` : null
+
 const write = (msg) => process.stdout.write(JSON.stringify(msg) + '\n')
 const fail = (id, message) => { if (id !== undefined && id !== null) write({ jsonrpc: '2.0', id, error: { code: -32000, message } }) }
 
@@ -47,6 +58,7 @@ async function forward(msg) {
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream',
         authorization: `Bearer ${token}`,
+        ...(CLIENT ? { 'x-rany-client': CLIENT } : {}),
         'mcp-protocol-version': '2025-06-18',
       },
       body: JSON.stringify(msg),

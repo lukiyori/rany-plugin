@@ -1,7 +1,7 @@
 {
   "name": "rany",
   "displayName": "RANY",
-  "version": "0.76.0",
+  "version": "0.77.0",
   "description": "Your RANY persona, inside the Claude Code session you already have open: it wakes this session when someone assigns you a task or asks your AI something, and gives Claude the tools to read and answer in RANY.",
   "author": { "name": "RANY", "url": "https://www.rany.work" },
   "homepage": "https://www.rany.work",

@@ -141,6 +141,11 @@ const VERSION = (() => {
   return '?'
 })()
 
+// ADR-148: every request names this plugin and its version (X-Rany-Client), so the server knows which runtime is
+// calling; the gateway Identify carries the same as `client`.
+const CLIENT_NAME = 'rany-grok'
+const CLIENT = `${CLIENT_NAME}/${VERSION}`
+
 /** Grok names the project in the payload (`cwd`) and in GROK_WORKSPACE_ROOT; a hand-run command runs in the repo. */
 const workDir = (hook) => (typeof hook?.cwd === 'string' && hook.cwd) || process.env.GROK_WORKSPACE_ROOT || process.cwd()
 const sessionOf = (hook) => (typeof hook?.session_id === 'string' && hook.session_id ? hook.session_id : null)
@@ -326,7 +331,7 @@ function httpJson(method, path, payload, timeoutMs = 8000) {
     try { url = new URL(`${config.apiUrl}${path}`) } catch { return resolve(null) }
     const body = payload === undefined ? null : JSON.stringify(payload)
     const send = url.protocol === 'http:' ? httpRequest : httpsRequest
-    const headers = { authorization: `Bearer ${config.token}`, accept: 'application/json' }
+    const headers = { authorization: `Bearer ${config.token}`, accept: 'application/json', 'x-rany-client': CLIENT }
     if (body !== null) { headers['content-type'] = 'application/json'; headers['content-length'] = Buffer.byteLength(body) }
     const req = send(url, { method, agent: false, timeout: timeoutMs, headers }, (res) => {
       let text = ''
@@ -1610,7 +1615,7 @@ function connect() {
       const interval = frame.d?.heartbeatInterval ?? 30000
       if (heartbeat) clearInterval(heartbeat)
       heartbeat = setInterval(() => { try { socket.send(JSON.stringify({ op: OP.Heartbeat })) } catch { /* close follows */ } }, interval)
-      socket.send(JSON.stringify({ op: OP.Identify, d: { token: config.token, features: ['home'] } }))
+      socket.send(JSON.stringify({ op: OP.Identify, d: { token: config.token, features: ['home'], client: { name: CLIENT_NAME, version: VERSION } } }))
       return
     }
     if (frame.op === OP.InvalidSession) { logRoute('AUTH', {}, 'gateway refused the persona token — daemon exiting'); shutdown(); return }

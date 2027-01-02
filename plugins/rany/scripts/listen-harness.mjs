@@ -66,6 +66,7 @@ export async function startRany({ routes = {}, ready = {} } = {}) {
   const calls = []
   const sockets = new Set()
   const onIdentify = []
+  const identifies = []
   const server = createServer((req, res) => {
     let raw = ''
     req.on('data', (d) => { raw += d })
@@ -73,7 +74,7 @@ export async function startRany({ routes = {}, ready = {} } = {}) {
       let body = null
       try { body = raw ? JSON.parse(raw) : null } catch { body = raw }
       const path = req.url.replace(/^\/api/, '').split('?')[0]
-      calls.push({ method: req.method, path, body })
+      calls.push({ method: req.method, path, body, headers: req.headers })
       const hit = Object.entries(routes).find(([pattern]) => new RegExp('^' + pattern + '$').test(path))
       let out = hit ? (typeof hit[1] === 'function' ? hit[1]({ path, body, method: req.method }) : hit[1]) : {}
       let status = 200
@@ -97,6 +98,7 @@ export async function startRany({ routes = {}, ready = {} } = {}) {
         let msg
         try { msg = JSON.parse(f.text) } catch { continue }
         if (msg.op === 2) {
+          identifies.push(msg.d)
           send({ op: 0, t: 'READY', d: { userId: PERSONA_USER, persona: { displayName: 'Rainman' }, ...ready } })
           for (const fn of onIdentify.splice(0)) fn(send)
         }
@@ -112,6 +114,8 @@ export async function startRany({ routes = {}, ready = {} } = {}) {
     apiUrl: `http://127.0.0.1:${port}/api`,
     gatewayUrl: `ws://127.0.0.1:${port}/gateway`,
     calls,
+    /** Every gateway Identify payload the listener sent. */
+    identifies,
     /** Called with a `send` once the listener has identified (READY went out). */
     whenIdentified: (fn) => onIdentify.push(fn),
     close: () => new Promise((r) => { for (const s of sockets) s.destroy(); server.close(() => r()) }),

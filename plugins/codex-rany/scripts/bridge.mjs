@@ -119,6 +119,11 @@ const VERSION = (() => {
   } catch { return '?' }
 })()
 
+// ADR-148: every request names this plugin and its version (X-Rany-Client), so the server knows which runtime is
+// calling; the gateway Identify carries the same as `client`.
+const CLIENT_NAME = 'rany-codex'
+const CLIENT = `${CLIENT_NAME}/${VERSION}`
+
 function loadBindings() {
   return readJson(bindFile, {}).value?.boards ?? {}
 }
@@ -490,7 +495,7 @@ function getJson(path, timeoutMs = 5000) {
     const send = url.protocol === 'http:' ? httpRequest : httpsRequest
     const req = send(url, {
       method: 'GET', agent: false, timeout: timeoutMs,
-      headers: { authorization: `Bearer ${config.token}`, accept: 'application/json' },
+      headers: { authorization: `Bearer ${config.token}`, 'x-rany-client': CLIENT, accept: 'application/json' },
     }, (res) => {
       if (res.statusCode !== 200) { res.resume(); return resolve(null) }
       let body = ''
@@ -544,7 +549,7 @@ function postJson(path, payload, timeoutMs = 8000) {
       headers: {
         'content-type': 'application/json',
         'content-length': Buffer.byteLength(body),
-        authorization: `Bearer ${config.token}`,
+        authorization: `Bearer ${config.token}`, 'x-rany-client': CLIENT,
       },
     }, (res) => {
       let text = ''
@@ -574,7 +579,7 @@ function fetchBoardInfo(boardId, timeoutMs = 5000) {
     const send = url.protocol === 'http:' ? httpRequest : httpsRequest
     const req = send(url, {
       method: 'GET', agent: false, timeout: timeoutMs,
-      headers: { authorization: `Bearer ${config.token}`, accept: 'application/json' },
+      headers: { authorization: `Bearer ${config.token}`, 'x-rany-client': CLIENT, accept: 'application/json' },
     }, (res) => {
       if (res.statusCode !== 200) { res.resume(); return resolve(null) }
       let body = ''
@@ -855,7 +860,7 @@ function declareBoards(projectKey, boardIds, timeoutMs = 5000, extra = {}) {
       headers: {
         'content-type': 'application/json',
         'content-length': Buffer.byteLength(body),
-        authorization: `Bearer ${config.token}`,
+        authorization: `Bearer ${config.token}`, 'x-rany-client': CLIENT,
       },
     }, (res) => { res.resume(); res.on('end', resolve); res.on('error', () => resolve()) })
     req.on('timeout', () => req.destroy())
@@ -2431,7 +2436,7 @@ function connect() {
       }, interval)
       // `features: ['home']`: this bridge routes conversations by the persona's home (ADR-047), so the
       // gateway may hand it conversations at all — older plugins, which guessed a thread, get none.
-      socket.send(JSON.stringify({ op: OP.Identify, d: { token: config.token, features: ['home'] } }))
+      socket.send(JSON.stringify({ op: OP.Identify, d: { token: config.token, features: ['home'], client: { name: CLIENT_NAME, version: VERSION } } }))
       return
     }
 
