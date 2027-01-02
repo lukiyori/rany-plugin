@@ -31,6 +31,7 @@ import { sessionAnnouncement } from './seat-session.mjs'
 import { CONDUCTOR_MAX_DEFAULT, addLedgerLine, canAddSeat, conductorSummary, conductorWake, isConductor,
   normalizeState, seatOfWorktree, seatsToReleaseOnOff, sessionSeats, setConductor, setSubAgent, subAgentRules, worktreePath } from './seat-conductor.mjs'
 import { inviteCodeIn, inviteCodeToJoin } from './prompt-invite.mjs'
+import { joinRoomRefusal } from './join-guard.mjs'
 import { seatTitleOf, titleSequence } from './seat-title.mjs'
 import { loadRepoRules, repoRulesLines, checkToolCall, refusalReason, sessionBrief } from './repo-rules.mjs'
 import { riskyCall, permissionCard, decisionOf, stillWaiting, callKey,
@@ -2194,6 +2195,17 @@ if (process.argv.includes('--ask-guard')) {
       },
     }) + '\n')
   }
+  process.exit(QUIET)
+}
+
+/** `--join-guard` (PreToolUse on the MCP `join_room` tool, ROOM-92): a seat taken that way is never woken, so the
+ *  call is refused with the command that takes a seat this session wakes for. */
+if (process.argv.includes('--join-guard')) {
+  const hook = await readHookInput()
+  const reason = joinRoomRefusal(hook?.tool_input, `node "${listenPath()}"`)
+  if (reason) process.stdout.write(JSON.stringify({
+    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+  }) + '\n')
   process.exit(QUIET)
 }
 

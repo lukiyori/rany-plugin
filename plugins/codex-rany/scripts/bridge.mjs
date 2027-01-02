@@ -31,6 +31,7 @@ import { sessionAnnouncement, seatKnowsThread } from './seat-session.mjs'
 import { statusLines } from './bridge-status.mjs'
 import { redactSecrets as redactShapes, secretValuesFromEnv } from './redact.mjs'
 import { knowledgeEntry, knowledgeBlock } from './seat-knowledge.mjs'
+import { joinRoomRefusal } from './join-guard.mjs'
 // Known-value masking: also mask the actual secret values this machine holds (see rany/listen.mjs for the why).
 const ENV_SECRETS = secretValuesFromEnv(process.env)
 const redactSecrets = (t) => redactShapes(t, { values: ENV_SECRETS })
@@ -901,6 +902,17 @@ if (has('--rules-brief') || has('--rules-guard')) {
       },
     }) + '\n')
   }
+  process.exit(0)
+}
+
+/** `--join-guard` (PreToolUse on the MCP `join_room` tool, ROOM-92): a seat taken that way is never woken, so the
+ *  call is refused with the command that takes a seat this thread wakes for. */
+if (has('--join-guard')) {
+  const here = new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')
+  const reason = joinRoomRefusal((await hookInput())?.tool_input, `node "${decodeURIComponent(here)}"`)
+  if (reason) process.stdout.write(JSON.stringify({
+    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+  }) + '\n')
   process.exit(0)
 }
 

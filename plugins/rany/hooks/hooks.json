@@ -74,6 +74,16 @@
     ],
     "PreToolUse": [
       {
+        "matcher": "mcp__.*rany.*__join_room",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/listen.mjs\" --join-guard",
+            "timeout": 10
+          }
+        ]
+      },
+      {
         "matcher": "AskUserQuestion",
         "hooks": [
           {

@@ -64,6 +64,16 @@
     ],
     "PreToolUse": [
       {
+        "matcher": "mcp__.*rany.*__join_room",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${PLUGIN_ROOT}/scripts/bridge.mjs\" --join-guard",
+            "timeout": 10
+          }
+        ]
+      },
+      {
         "matcher": "Bash|apply_patch",
         "hooks": [
           {
