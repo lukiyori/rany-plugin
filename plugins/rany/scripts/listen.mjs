@@ -22,7 +22,7 @@
 import { readFileSync, writeFileSync, appendFileSync, unlinkSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
 import { spawn, spawnSync } from 'node:child_process'
 import { basename, dirname, join } from 'node:path'
-import { homedir, tmpdir } from 'node:os'
+import { homedir, tmpdir, uptime } from 'node:os'
 import { createHash } from 'node:crypto'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
@@ -34,6 +34,9 @@ import { CONDUCTOR_MAX_DEFAULT, addLedgerLine, canAddSeat, conductorSummary, con
 import { inviteCodeIn, inviteCodeToJoin } from './prompt-invite.mjs'
 import { joinRoomRefusal } from './join-guard.mjs'
 import { seatTitleOf, titleSequence } from './seat-title.mjs'
+import { bindingOwned, checkoutLead, markReleased, resumedBy, resumeTakeSet, seatResumeOrder } from './seat-owner.mjs'
+import { readJson, updateJson } from './json-store.mjs'
+import { claudeAncestor, listProcessesAsync, windowOpen } from './owner-process.mjs'
 import { loadRepoRules, repoRulesLines, checkToolCall, refusalReason, sessionBrief } from './repo-rules.mjs'
 import { riskyCall, permissionCard, decisionOf, stillWaiting, callKey,
   forgetTokens, isForgiven, mergeForgiven, parseForgetNote, floorCardAppliesInMode,
@@ -113,7 +116,21 @@ const samePath = (a, b) => norm(a) === norm(b)
 const norm = (p) => p.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase()
 
 function loadBindings() {
-  try { return JSON.parse(readFileSync(bindFile, 'utf8')).boards ?? {} } catch { return {} }
+  return readJson(bindFile, {}).value?.boards ?? {}
+}
+
+/**
+ * Change bindings.json: `fn(boards)` edits a map read NOW, right before the atomic write (json-store.mjs). Every
+ * window and the Codex bridge write this file; a map loaded before a network call and written after it put back a
+ * seat another window had just let go, and a half-read file saved as `{}` wiped everyone's seats. Returns false,
+ * writing nothing, when the file exists but cannot be read.
+ */
+function mutateBindings(fn) {
+  return updateJson(bindFile, { boards: {} }, (doc) => {
+    const boards = doc && typeof doc === 'object' && doc.boards && typeof doc.boards === 'object' ? doc.boards : {}
+    fn(boards)
+    return { ...(doc && typeof doc === 'object' ? doc : {}), boards }
+  })
 }
 
 /** Conductor mode (ADR-133): which sessions hold several seats, their sub-agents and ledgers. */
@@ -281,6 +298,43 @@ function checkoutMates(seats, mySeatId, dir) {
     && entryDir(claimedBy(String(s.agentId))) && samePath(entryDir(claimedBy(String(s.agentId))), dir))
 }
 
+/** Is a checkout mate's window there to take a message? A Claude seat: its session looks live (sessionLooksLive). A
+ *  Codex seat: its binding names a thread the bridge still counts as open (codex-sessions), or — a bare directory the
+ *  bridge wrote without one — we cannot tell, and it is given the benefit of the doubt, as before. */
+function mateLive(id) {
+  const e = claimedBy(String(id))
+  if (!e) return false
+  if (typeof e === 'string') return true
+  if ((e.agent ?? 'claude') === 'claude') {
+    if (e.sessionId === sessionId) return true
+    // A window of an older plugin leaves no owner or tool-call stamp: nothing says it is gone, so it keeps the lead
+    // it always had — two leads (it answers too) would be worse than the old behaviour.
+    const f = sessionFacts(e.sessionId)
+    return f.known ? windowOpen(f, BUSY_WINDOW_MS) : true
+  }
+  return codexThreadLive(e.threadId)
+}
+
+/** Is that Codex thread open? The bridge keeps one file per open thread in ~/.rany-plugin/codex-sessions/ (its hook
+ *  stamps `ts` every turn; a Codex process id too). No such directory — no bridge on this machine, or an older one —
+ *  says nothing, so the mate counts as live, as before. */
+const CODEX_SESSION_STALE_MS = 20 * 60_000 // the bridge's SESSION_STALE_MS
+function codexThreadLive(threadId) {
+  if (!threadId) return true
+  const dir = join(homedir(), '.rany-plugin', 'codex-sessions')
+  let names
+  try { names = readdirSync(dir) } catch { return true }
+  for (const n of names) {
+    if (!n.endsWith('.json')) continue
+    const row = readJson(join(dir, n), null).value
+    if (!row || String(row.threadId ?? '') !== String(threadId)) continue
+    if (Date.now() - (Number(row.ts) || 0) < CODEX_SESSION_STALE_MS) return true
+    // A pid recorded before this machine last booted may belong to something else by now (the bridge's sessionOpen).
+    return Number(row.pid) > 0 && Number(row.ts) > Date.now() - uptime() * 1000 && alive(Number(row.pid))
+  }
+  return false
+}
+
 /** The session the marker says is active right now (the window that most recently finished a turn),
  *  or null when the mark is missing or stale. */
 function activeSessionId() {
@@ -310,10 +364,22 @@ function claimSentInvite(code) {
  *     session rather than one per repo, only the active window answers — otherwise every window open
  *     in that repo would wake at once, the very thing session ownership removes.
  */
-function ownedHere(entry) {
-  if (!entry) return false
-  if (typeof entry === 'string') return samePath(entry, projectDir) && isActiveSession()
-  return Boolean(sessionId) && entry.sessionId === sessionId
+function ownedHere(entry, kind = 'board') {
+  // seat-owner.mjs: a window with a session id owns its own session-scoped Claude bindings; a bare directory only
+  // for a BOARD (the legacy form older plugins wrote). A bare-directory SEAT — what the Codex bridge wrote when it
+  // could not name its thread — is never a session window's (ROOM-95).
+  return bindingOwned(entry, { sessionId, projectDir, samePath, activeSessionId: activeSessionId(), kind })
+}
+
+/** Does THIS session hold work-room seat `id`? */
+function seatOwnedHere(id) {
+  return ownedHere(claimedBy(id), 'seat')
+}
+
+/** Is `id` a work-room seat this machine knows of (in any repository's seat history)? Then a bare-directory binding
+ *  for it is a seat's, not a board's. */
+function knownSeat(id, repos = loadSeatHistory()) {
+  return Object.values(repos).some((seats) => seats && typeof seats === 'object' && seats[String(id)])
 }
 
 /**
@@ -416,17 +482,16 @@ async function bindBoard(boardId) {
   // Resolve the human names first, so the binding carries "General (Rany)" — legible in the file, in
   // the confirmation, and in the next session's re-bind reminder — not a bare number.
   const info = await fetchBoardInfo(boardId)
-  const boards = loadBindings()
-  // Session-scoped when we know the session (the normal case); a bare directory string only on an
-  // older Claude that does not export the id, which keeps the previous behaviour rather than losing
-  // the binding entirely.
-  boards[boardId] = sessionId
-    ? { dir: projectDir, agent: 'claude', sessionId, ts: Date.now(),
-        boardName: info?.name ?? null, guildName: info?.guildName ?? null }
-    : projectDir
   try {
-    mkdirSync(dirname(bindFile), { recursive: true })
-    writeFileSync(bindFile, JSON.stringify({ boards }, null, 2))
+    // Session-scoped when we know the session (the normal case); a bare directory string only on an
+    // older Claude that does not export the id, which keeps the previous behaviour rather than losing
+    // the binding entirely.
+    if (!mutateBindings((boards) => {
+      boards[boardId] = sessionId
+        ? { dir: projectDir, agent: 'claude', sessionId, ts: Date.now(),
+            boardName: info?.name ?? null, guildName: info?.guildName ?? null }
+        : projectDir
+    })) throw new Error('bindings.json could not be read, so it was left as it is')
     recordHistory(boardId, info)
     const label = info?.name
       ? (info.guildName ? `${info.name} (${info.guildName})` : info.name)
@@ -443,8 +508,14 @@ async function bindBoard(boardId) {
  *  pointing at this repo. Guild ids bound for conversations ride along harmlessly: a guild's default
  *  board carries the guild's own id, so what the server records is a board either way. */
 function boardsHere() {
+  // A bare directory of this checkout is claimed as before for a BOARD (older plugins bound boards that way); for a
+  // SEAT this machine knows (seat-history) only by a listener with no session id (ROOM-95) — declared by a Claude
+  // window, the server would route a Codex seat's work to it.
+  const repos = loadSeatHistory()
   return Object.entries(loadBindings())
-    .filter(([, e]) => (typeof e === 'string' ? samePath(e, projectDir) : e?.sessionId === sessionId))
+    .filter(([id, e]) => (typeof e === 'string'
+      ? samePath(e, projectDir) && (!sessionId || !knownSeat(id, repos))
+      : e && (e.agent ?? 'claude') === 'claude' && Boolean(sessionId) && e.sessionId === sessionId))
     .map(([id]) => id)
 }
 
@@ -453,22 +524,21 @@ function boardsHere() {
  *  are left alone: they are not this session's to remove. */
 function dropMyBindings() {
   if (!sessionId) return
-  const boards = loadBindings()
-  let changed = false
-  for (const [id, e] of Object.entries(boards))
-    if (typeof e === 'object' && e?.sessionId === sessionId) { delete boards[id]; changed = true }
-  if (!changed) return
-  try { writeFileSync(bindFile, JSON.stringify({ boards }, null, 2)) } catch { /* best effort */ }
+  if (!Object.values(loadBindings()).some((e) => e && typeof e === 'object' && e.sessionId === sessionId)) return
+  try {
+    mutateBindings((boards) => {
+      for (const [id, e] of Object.entries(boards))
+        if (e && typeof e === 'object' && e.sessionId === sessionId) delete boards[id]
+    })
+  } catch { /* best effort */ }
 }
 
 /** Let go of ONE seat's binding (rany-leave), as opposed to `dropMyBindings`' all-of-them at SessionEnd.
  *  Best-effort — the server-side removal is what actually frees the seat; this just stops THIS window
  *  routing to it. Board/guild bindings are never touched. */
 function dropSeatBinding(agentId) {
-  const boards = loadBindings()
-  if (!boards[String(agentId)]) return
-  delete boards[String(agentId)]
-  try { writeFileSync(bindFile, JSON.stringify({ boards }, null, 2)) } catch { /* best effort */ }
+  if (!loadBindings()[String(agentId)]) return
+  try { mutateBindings((boards) => { delete boards[String(agentId)] }) } catch { /* best effort */ }
 }
 
 /** One live SEAT per session (a terminal is one pair of hands). Binding a seat here releases any OTHER
@@ -555,13 +625,25 @@ function boardLabel(boardId, h) {
 const seatHistoryFile = join(homedir(), '.rany-plugin', 'seat-history.json')
 
 function loadSeatHistory() {
-  try { return JSON.parse(readFileSync(seatHistoryFile, 'utf8')).repos ?? {} } catch { return {} }
+  return readJson(seatHistoryFile, {}).value?.repos ?? {}
 }
 
-function saveSeatHistory(repos) {
-  try { mkdirSync(dirname(seatHistoryFile), { recursive: true }); writeFileSync(seatHistoryFile, JSON.stringify({ repos }, null, 2)) }
-  catch { /* best effort — the binding itself still saved */ }
+/** Change seat-history.json with a read done NOW (json-store.mjs); `fn(repos)` edits it in place and may return
+ *  false to write nothing. Never writes over a file it could not read — that lost every repository's seats. */
+function mutateSeatHistory(fn) {
+  let wrote = false
+  try {
+    updateJson(seatHistoryFile, { repos: {} }, (doc) => {
+      const repos = doc && typeof doc === 'object' && doc.repos && typeof doc.repos === 'object' ? doc.repos : {}
+      if (fn(repos) === false) throw new NoChange()
+      wrote = true
+      return { ...(doc && typeof doc === 'object' ? doc : {}), repos }
+    })
+  } catch (e) { if (!(e instanceof NoChange)) { /* best effort — the binding itself still saved */ } }
+  return wrote
 }
+class NoChange extends Error {}
+
 
 /** How many past local sessions a seat remembers. Enough to find the right conversation again when a
  *  couple of windows were opened for one seat in a day; not a transcript archive. */
@@ -569,7 +651,9 @@ const SEAT_SESSIONS_KEPT = 5
 
 /** Remember (or refresh) a seat this repo joined, with what the wake-ups need to name it. */
 function recordSeat(agentId, seat, sid = sessionId) {
-  const repos = loadSeatHistory()
+  mutateSeatHistory((repos) => recordSeatIn(repos, agentId, seat, sid))
+}
+function recordSeatIn(repos, agentId, seat, sid) {
   const key = norm(projectDir)
   const seats = repos[key] ?? {}
   const was = seats[String(agentId)]
@@ -586,7 +670,6 @@ function recordSeat(agentId, seat, sid = sessionId) {
     sessions: rememberSession(was?.sessions, sid),
   }
   repos[key] = seats
-  saveSeatHistory(repos)
 }
 
 /** The seat's session list with `sid` at the front: newest first, no duplicates, capped. */
@@ -598,11 +681,18 @@ function rememberSession(list, sid) {
 
 /** The seat is gone for good (removed by the owner, room closed): stop offering to take it back. */
 function forgetSeat(agentId) {
-  const repos = loadSeatHistory()
-  const seats = repos[norm(projectDir)]
-  if (!seats || !seats[String(agentId)]) return
-  delete seats[String(agentId)]
-  saveSeatHistory(repos)
+  mutateSeatHistory((repos) => {
+    const seats = repos[norm(projectDir)]
+    if (!seats || !seats[String(agentId)]) return false
+    delete seats[String(agentId)]
+  })
+}
+
+/** This session moved off these seats (it took another): mark them released in seat-history, so the resume rule
+ *  does not hand them back at the next turn's end (seat-owner.mjs: resumedBy). */
+function noteReleased(seatIds, sid = sessionId) {
+  if (!sid || !seatIds.length) return
+  mutateSeatHistory((repos) => markReleased(repos[norm(projectDir)], seatIds, sid) || false)
 }
 
 /** This repo's remembered Claude seats. */
@@ -629,25 +719,27 @@ function noteSeatSessions() {
   if (!sessionId) return []
   const mine = mySeatIds()
   if (!mine.length) return []
-  const repos = loadSeatHistory()
-  const seats = repos[norm(projectDir)]
-  if (!seats) return []
   const fresh = []
-  let changed = false
-  for (const id of mine) {
-    const s = seats[id]
-    if (!s) continue
-    const say = sessionAnnouncement(s.sessions, sessionId)
-    // 'new': the seat learned this window only now, and the history must record it. 'reopened': a
-    // RESUMED conversation, whose close we reported and never took back — see seat-session.mjs.
-    if (say === 'new') s.sessions = rememberSession(s.sessions, sessionId)
-    if (say !== 'none') fresh.push(id)
-    // One turn is a long way apart in wall-clock terms; a stamp per listener run costs one small write.
-    s.sessions[0].seen = new Date().toISOString()
-    delete s.sessions[0].closedAt
-    changed = true
-  }
-  if (changed) saveSeatHistory(repos)
+  mutateSeatHistory((repos) => {
+    const seats = repos[norm(projectDir)]
+    if (!seats) return false
+    let changed = false
+    for (const id of mine) {
+      const s = seats[id]
+      if (!s) continue
+      const say = sessionAnnouncement(s.sessions, sessionId)
+      // 'new': the seat learned this window only now, and the history must record it. 'reopened': a
+      // RESUMED conversation, whose close we reported and never took back — see seat-session.mjs.
+      if (say === 'new') s.sessions = rememberSession(s.sessions, sessionId)
+      if (say !== 'none') fresh.push(id)
+      // One turn is a long way apart in wall-clock terms; a stamp per listener run costs one small write.
+      s.sessions[0].seen = new Date().toISOString()
+      delete s.sessions[0].closedAt
+      delete s.sessions[0].releasedAt // held again, so it is not "let go" any more
+      changed = true
+    }
+    return changed
+  })
   return fresh
 }
 
@@ -657,18 +749,19 @@ function closeMySeatSessions() {
   if (!sessionId) return
   const mine = mySeatIds()
   if (!mine.length) return
-  const repos = loadSeatHistory()
-  const seats = repos[norm(projectDir)]
-  if (!seats) return
-  let changed = false
-  for (const id of mine) {
-    const entry = (seats[id]?.sessions ?? []).find((s) => String(s?.id ?? '') === String(sessionId))
-    if (!entry) continue
-    entry.closedAt = new Date().toISOString()
-    delete entry.seen
-    changed = true
-  }
-  if (changed) saveSeatHistory(repos)
+  mutateSeatHistory((repos) => {
+    const seats = repos[norm(projectDir)]
+    if (!seats) return false
+    let changed = false
+    for (const id of mine) {
+      const entry = (seats[id]?.sessions ?? []).find((s) => String(s?.id ?? '') === String(sessionId))
+      if (!entry) continue
+      entry.closedAt = new Date().toISOString()
+      delete entry.seen
+      changed = true
+    }
+    return changed
+  })
 }
 
 /** The newest local session remembered for a seat that is NOT `exclude` (this window), or null. */
@@ -737,14 +830,68 @@ function resumeListing() {
  *  not keep a seat from its rightful next session. */
 function heldByAnotherLiveSession(id) {
   const e = claimedBy(id)
-  if (!e || typeof e !== 'object' || !e.sessionId || e.sessionId === sessionId) return false
+  if (!e || typeof e !== 'object') return false
+  // Another runtime's seat (a Codex thread): never this plugin's to take, whatever its liveness — the bridge decides.
+  if (e.agent && e.agent !== 'claude') return true
+  if (!e.sessionId || e.sessionId === sessionId) return false
+  return sessionLooksLive(e.sessionId)
+}
+
+/** How long a window counts as busy after its last tool call, when its listener is not running (mid-turn). */
+const BUSY_WINDOW_MS = 20 * 60_000
+
+/**
+ * Is that Claude session's window open? Its listener's pid file names a live process (the window is idle, waiting
+ * for the room) — OR it made a tool call within BUSY_WINDOW_MS (mid-turn: the listener exits when it wakes the
+ * session and starts again only at the turn's end, so a busy window had no pid file and its seat was taken from it).
+ */
+function sessionLooksLive(sid) {
+  const f = sessionFacts(sid)
+  return windowOpen(f, BUSY_WINDOW_MS)
+}
+
+const sessionKey = (sid) => createHash('sha256').update(String(sid)).digest('hex').slice(0, 16)
+/** What a session's files say about its window (owner-process.mjs windowOpen): its Claude Code process, its listener,
+ *  its last tool call. `known` is false when the session left none of them — a window of an older plugin, which wrote
+ *  only the listener pid. */
+function sessionFacts(sid) {
+  const key = sessionKey(sid)
+  let owner = null
+  try { owner = Number(JSON.parse(readFileSync(join(stateDir, 'sessions', key + '.owner'), 'utf8')).pid) || null } catch { /* never found */ }
+  let listenerPid = null
+  try { listenerPid = Number(readFileSync(join(stateDir, 'sessions', key + '.pid'), 'utf8').trim()) || null } catch { /* not listening */ }
+  let busyAgeMs = null
+  try { busyAgeMs = Date.now() - statSync(join(stateDir, 'sessions', key + '.busy')).mtimeMs } catch { /* no tool call stamped */ }
+  return { owner, ownerAlive: owner ? alive(owner) : false, listenerAlive: listenerPid ? alive(listenerPid) : false, busyAgeMs,
+    known: Boolean(owner || listenerPid || busyAgeMs != null) }
+}
+
+/** Remember which Claude Code process this session's window is (owner-process.mjs), once per session, without holding
+ *  up the listener: the process list takes about a second on Windows. RANY_OWNER_LOOKUP=off skips it (tests). */
+function noteOwner() {
+  if (!sessionId || process.env.RANY_OWNER_LOOKUP === 'off') return
+  const f = join(stateDir, 'sessions', sessionKey(sessionId) + '.owner')
+  try { const pid = Number(JSON.parse(readFileSync(f, 'utf8')).pid); if (pid && alive(pid)) return } catch { /* look it up */ }
+  void listProcessesAsync().then((procs) => {
+    const pid = claudeAncestor(procs, process.ppid)
+    if (!pid) return
+    try { mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, JSON.stringify({ pid, ts: Date.now() })) } catch { /* best effort */ }
+  })
+}
+
+/** PostToolUse: this window is working (see sessionLooksLive). Removed at SessionEnd. */
+function markBusy() {
+  if (!sessionId) return
   try {
-    const pid = Number(readFileSync(join(stateDir, 'sessions',
-      createHash('sha256').update(String(e.sessionId)).digest('hex').slice(0, 16) + '.pid'), 'utf8').trim())
-    if (!pid) return false
-    process.kill(pid, 0)
-    return true
-  } catch { return false }
+    const f = join(stateDir, 'sessions', createHash('sha256').update(sessionId).digest('hex').slice(0, 16) + '.busy')
+    mkdirSync(dirname(f), { recursive: true })
+    writeFileSync(f, String(Date.now()))
+  } catch { /* best effort */ }
+}
+function clearBusy() {
+  if (!sessionId) return
+  for (const ext of ['.busy', '.owner'])
+    try { unlinkSync(join(stateDir, 'sessions', sessionKey(sessionId) + ext)) } catch { /* none */ }
 }
 
 const REATTACH_REFUSALS = {
@@ -768,20 +915,22 @@ async function reattachSeat(agentId, h, sid = sessionId) {
       + `${REATTACH_REFUSALS[res?.body?.error] ?? `the server refused (${res?.status ?? 'offline'})`}.`
   }
   const seat = res.body
-  const boards = loadBindings()
-  boards[seat.agentId] = sid
-    ? { dir: projectDir, agent: 'claude', sessionId: sid, ts: Date.now(),
-        room: { channelId: seat.channelId, guildId: seat.guildId, name: seat.name, roomName: seat.roomName ?? null, invite: null } }
-    : projectDir
-  // One seat per terminal: taking a seat back releases any other seat this same session was holding —
-  // unless the session conducts several rooms (ADR-133), each through a sub-agent of its own.
-  const dropped = conducting(sid) ? [] : releaseOtherSeats(boards, seat.agentId, sid)
+  let dropped = []
   try {
-    mkdirSync(dirname(bindFile), { recursive: true })
-    writeFileSync(bindFile, JSON.stringify({ boards }, null, 2))
+    // Read NOW, after the network call: a map loaded before it would put back whatever changed meanwhile.
+    if (!mutateBindings((boards) => {
+      boards[seat.agentId] = sid
+        ? { dir: projectDir, agent: 'claude', sessionId: sid, ts: Date.now(),
+            room: { channelId: seat.channelId, guildId: seat.guildId, name: seat.name, roomName: seat.roomName ?? null, invite: null } }
+        : projectDir
+      // One seat per terminal: taking a seat back releases any other seat this same session was holding —
+      // unless the session conducts several rooms (ADR-133), each through a sub-agent of its own.
+      dropped = conducting(sid) ? [] : releaseOtherSeats(boards, seat.agentId, sid)
+    })) throw new Error('bindings.json could not be read, so it was left as it is')
   } catch (e) {
     return `RANY: took back the seat, but could not save the binding (${e?.message ?? e}).`
   }
+  noteReleased(dropped.map((s) => s.id), sid)
   // Same window, same screen: the launcher learns the seat here too, not only on a fresh join.
   writeTermHandoff(seat.agentId, seat.channelId, seat.name)
   // Read before recording: the seat's LAST local session is the one this window is not.
@@ -877,9 +1026,9 @@ async function reattachRememberedSeats({ deliberate = false } = {}) {
   // A seat whose OWN conversation this session continues (`claude --resume <id>`) comes back by itself: resuming
   // that conversation is the deliberate act (the owner, 2026-12-28: "claude resume xxx yapınca açıldığında rejoin'de
   // olmalı otomatik, niye uğraşıyorum ki?"). It goes first; a blank session still only offers.
-  const resumed = (h) => !!sessionId && Array.isArray(h?.sessions) && String(h.sessions[0]?.id ?? '') === String(sessionId)
-  const seats = seatsForRepo().sort((a, b) => (Number(resumed(b[1])) - Number(resumed(a[1])))
-    || String(b[1]?.lastJoined ?? '').localeCompare(String(a[1]?.lastJoined ?? '')))
+  const resumed = (h) => resumedBy(h, sessionId)
+  // Of two seats this conversation held, the one it was last working in (seat-owner.mjs: seatResumeOrder).
+  const seats = seatResumeOrder(seatsForRepo(), sessionId)
   for (const [id, h] of seats) {
     if (mine.has(id)) continue
     if (heldByAnotherLiveSession(id)) {
@@ -1755,19 +1904,22 @@ async function joinSeat(code, sid = sessionId) {
   if (!res?.ok)
     return `RANY: could not join the work room — ${JOIN_REFUSALS[res?.body?.error] ?? `the server refused (${res?.status ?? 'offline'})`}.`
   const seat = res.body
-  boards[seat.agentId] = sid
-    ? { dir: projectDir, agent: 'claude', sessionId: sid, ts: Date.now(),
-        room: { channelId: seat.channelId, guildId: seat.guildId, name: seat.name, roomName: seat.roomName ?? null, invite: code } }
-    : projectDir
-  // One seat per terminal: joining a new room in a session that already holds a seat MOVES it here,
-  // instead of leaving this window waking as two seats in two rooms — unless it conducts (ADR-133).
-  const dropped = conducting(sid) ? [] : releaseOtherSeats(boards, seat.agentId, sid)
+  let dropped = []
   try {
-    mkdirSync(dirname(bindFile), { recursive: true })
-    writeFileSync(bindFile, JSON.stringify({ boards }, null, 2))
+    // Read NOW, after the network call (json-store.mjs): the map read above is seconds old.
+    if (!mutateBindings((fresh) => {
+      fresh[seat.agentId] = sid
+        ? { dir: projectDir, agent: 'claude', sessionId: sid, ts: Date.now(),
+            room: { channelId: seat.channelId, guildId: seat.guildId, name: seat.name, roomName: seat.roomName ?? null, invite: code } }
+        : projectDir
+      // One seat per terminal: joining a new room in a session that already holds a seat MOVES it here,
+      // instead of leaving this window waking as two seats in two rooms — unless it conducts (ADR-133).
+      dropped = conducting(sid) ? [] : releaseOtherSeats(fresh, seat.agentId, sid)
+    })) throw new Error('bindings.json could not be read, so it was left as it is')
   } catch (e) {
     return `RANY: joined the work room, but could not save the seat binding (${e?.message ?? e}).`
   }
+  noteReleased(dropped.map((s) => s.id), sid)
   // The launcher around this window has been holding its screen until it knew whose it was (ADR-050).
   writeTermHandoff(seat.agentId, seat.channelId, seat.name)
   recordSeat(seat.agentId, seat, sid) // so the next session in this repo takes the seat back by itself (db/0365)
@@ -1832,10 +1984,14 @@ if (conductAt !== -1) {
       `From now on every room wake says which sub-agent takes it; this main thread only routes and keeps the ledger.`,
     ].join('\n') + '\n')
   } else if (arg === 'off') {
-    const boards = loadBindings()
-    const drop = seatsToReleaseOnOff(boards, sessionId)
-    for (const s of drop) delete boards[s.id]
-    try { writeFileSync(bindFile, JSON.stringify({ boards }, null, 2)) } catch { /* the summary below still says it */ }
+    let drop = []
+    try {
+      mutateBindings((boards) => {
+        drop = seatsToReleaseOnOff(boards, sessionId)
+        for (const s of drop) delete boards[s.id]
+      })
+    } catch { /* the summary below still says it */ }
+    noteReleased(drop.map((s) => s.id))
     saveConductor(setConductor(loadConductor(), sessionId, false))
     await declareBoards(boardsHere())
     process.stdout.write([`RANY: conductor mode is OFF — this terminal is back to one seat.`, ...releasedLine(drop)].join('\n') + '\n')
@@ -2022,7 +2178,7 @@ if (process.argv.includes('--move-export')) {
  *  offers them and /rany-resume lists the conversation here. */
 function adoptMovedSeats(bundle) {
   if (!bundle.seats?.length) return
-  const repos = loadSeatHistory()
+  mutateSeatHistory((repos) => {
   const key = norm(projectDir)
   const seats = repos[key] ?? {}
   for (const s of bundle.seats) {
@@ -2036,7 +2192,7 @@ function adoptMovedSeats(bundle) {
     }
   }
   repos[key] = seats
-  saveSeatHistory(repos)
+  })
 }
 
 /** A presigned GET → its bytes, or null. Follows no redirect: storage answers the presigned URL itself. */
@@ -2361,6 +2517,7 @@ if (process.argv.includes('--beat')) {
   // never cost the agent its turn (async hook, short timeout, no retry).
   const seats = Object.entries(loadBindings())
     .filter(([, e]) => e && typeof e === 'object' && e.room && e.sessionId === sessionId).map(([id]) => id)
+  markBusy()
   handoffHeldSeat()
   if (config.token && seats.length > 0) {
     const hook = await readHookInput()
@@ -2547,6 +2704,7 @@ if (process.argv.includes('--stop')) {
   }
   closeMySeatSessions()
   dropMyBindings()
+  clearBusy()
   for (const id of closingSeats)
     await postJson(`/personas/@self/rooms/${id}/session`, { session: sessionId, open: false }, 2000)
   try { if (activeSessionId() === sessionId) unlinkSync(activeFile) } catch { /* fine */ }
@@ -2619,10 +2777,10 @@ refreshRestoreCommand()
 if (sessionId) {
   const mine = new Set(boardsHere())
   const holding = [...mine].some((id) => { const e = claimedBy(id); return e && typeof e === 'object' && e.room })
-  const resumedSeats = seatsForRepo().filter(([id, h]) => !mine.has(id)
-    && Array.isArray(h?.sessions) && String(h.sessions[0]?.id ?? '') === String(sessionId)
-    && !heldByAnotherLiveSession(id))
-  const take = conducting() ? resumedSeats : holding ? [] : resumedSeats.slice(0, 1)
+  // seat-owner.mjs: the seat the conversation was LAST working in, not the one recorded first; never one it let go
+  // of by moving to another seat (that came back on its own at the next turn's end); never one another window holds.
+  const take = resumeTakeSet(seatsForRepo(), sessionId,
+    { holding, conducting: conducting(), mine, heldElsewhere: (id) => heldByAnotherLiveSession(id) })
   if (take.length > 0) {
     markReminded(sessionId)
     const lines = []
@@ -2663,6 +2821,7 @@ if (sessionId && !alreadyReminded(sessionId)) {
 
 if (!claimLock()) process.exit(QUIET)
 markActive() // this window just started or finished a turn — it is the one to wake for un-routable events
+noteOwner()  // which Claude Code process this window is, so a busy window is never mistaken for a closed one
 // So this conversation can be resumed later for the seats it holds (/rany-resume). A seat that learns this
 // window only now was taken by an older plugin version: tell the room as well, or its tile would offer a
 // conversation that ended long ago. Best-effort and once per session — a join or re-attach reports it itself.
@@ -3232,7 +3391,7 @@ async function classify(type, d) {
     // Sent to ONE work-room seat (ADR-145 part 3): only the session holding that seat takes it, wherever the
     // guild is claimed; a seat held nowhere lets the step time out, which the run shows.
     const seatId = d.agentId ? String(d.agentId) : ''
-    if (seatId && !ownedHere(claimedBy(seatId))) {
+    if (seatId && !seatOwnedHere(seatId)) {
       logRoute('PERSONA_WORKFLOW', { guildId, stepId: d.stepId, agentId: seatId }, 'skip (seat not held here)')
       return null
     }
@@ -3332,17 +3491,29 @@ async function classify(type, d) {
     // çağırdım, hiçbir şey olmadı, terminali de kapatıp açmıştım"). The owner pressing Send IS the deliberate act: the
     // session open in that repository takes the remembered seat back first, then the new one. Every such session hears
     // the event, so the first to create the code's claim file wins and the others stand aside.
-    const remembered = (loadSeatHistory()[norm(projectDir)] ?? {})[from] ?? null
-    const held = ownedHere(claimedBy(from))
-    const orphan = !held && !!remembered && !heldByAnotherLiveSession(from) && claimSentInvite(code)
+    const rememberedAny = (loadSeatHistory()[norm(projectDir)] ?? {})[from] ?? null
+    // A seat another agent (Codex) joined is never taken back by a Claude session.
+    const remembered = (rememberedAny?.agent ?? 'claude') === 'claude' ? rememberedAny : null
+    const held = seatOwnedHere(from)
+    // An orphan seat goes to a window that is FREE (holds no seat) or already conducts several rooms: a window busy
+    // with another room's seat would otherwise pile up three seats and turn into a conductor unasked.
+    const free = conducting() || mySeatIds().length === 0
+    const orphan = !held && !!remembered && free && !heldByAnotherLiveSession(from) && claimSentInvite(code)
     if (!held && !orphan) {
-      logRoute(type, { channelId: d.channelId, agentId: from }, 'skip (that seat is not held here)')
+      logRoute(type, { channelId: d.channelId, agentId: from },
+        !held && remembered && !free ? 'skip (that seat is not held here; this window holds another)' : 'skip (that seat is not held here)')
       return null
     }
     const wasConductor = conducting()
     if (!wasConductor) saveConductor(setConductor(loadConductor(), sessionId, true))
     const back = orphan ? await reattachSeat(from, remembered) : null
     const joined = await joinSeat(code)
+    // The join failed: this window is not conducting anything new, so it must not stay a conductor (it would ADD
+    // every later seat instead of moving to it).
+    // Conducting means holding several seats: fewer than two after the attempt (the join failed, or its binding was
+    // not saved), and this window goes back to one seat per terminal.
+    if (!wasConductor && sessionSeats(loadBindings(), sessionId).length < 2)
+      saveConductor(setConductor(loadConductor(), sessionId, false))
     logRoute(type, { channelId: d.channelId, agentId: from }, orphan ? 'joined (sent invite, took the seat back first)' : 'joined (sent invite)')
     return [
       `RANY: your owner sent "${d.fromName ?? from}" into another work room (channel ${d.channelId}) from the web, and THIS`
@@ -3368,11 +3539,11 @@ async function classify(type, d) {
       : [{ agentId: d.agentId, boardId: d.boardId, name: d.agentName }]
     // Prefer the seat the event is ABOUT (a pause, a decision), else any seat bound here.
     // A seat joined by invite link is bound under its OWN id; a board-seated one under its board.
-    const bound = seats.filter((s) => s && (ownedHere(claimedBy(String(s.agentId)))
+    const bound = seats.filter((s) => s && (seatOwnedHere(String(s.agentId))
       || (s.boardId && ownedHere(claimedBy(String(s.boardId))))))
     // A message pulled from the seat's inbox (ADR-110) names the seat it was kept for; prefer that one, or a
     // second seat held by this session would take it and the first would be offered it again forever.
-    const seat = bound.find((s) => String(s.agentId) === String(d.forSeat ?? ''))
+    let seat = bound.find((s) => String(s.agentId) === String(d.forSeat ?? ''))
       ?? bound.find((s) => String(s.agentId) === String(d.agentId ?? '')) ?? bound[0]
     if (!seat) {
       logRoute(type, { channelId: d.channelId }, 'skip (no seat bound here)')
@@ -3385,17 +3556,26 @@ async function classify(type, d) {
     // explained). A NAMED seat always wakes: the owner chose it; the prompt then says who else shares
     // the tree. Directories come from bindings.json, which both plugins write.
     if (type === 'PERSONA_ROOM_MESSAGE') {
-      const mates = checkoutMates(seats, seat.agentId, projectDir)
-      if (mates.length > 0) {
-        const lead = [seat, ...mates].sort((a, b) => (BigInt(a.agentId) < BigInt(b.agentId) ? -1 : 1))[0]
-        if (!d.named && String(lead.agentId) !== String(seat.agentId)) {
+      const allMates = checkoutMates(seats, seat.agentId, projectDir)
+      // seat-owner.mjs: a mate whose window is gone (a crashed session's stale binding) cannot lead — it would take
+      // the message and nobody would answer; and a conductor whose OTHER seat is the lead answers as that seat.
+      const { lead, takeAs, liveMates: mates } = checkoutLead(seat, allMates.filter((s) => !bound.includes(s)).concat(bound.filter((s) => s !== seat)),
+        { isLive: (id) => bound.some((b) => String(b.agentId) === id) || mateLive(id), mine: bound })
+      // Answer as that other own seat only for a fresh everyone-message: a named one, or one pulled from a seat's
+      // inbox (forSeat), stays with its seat — switching left the first seat's inbox holding it, offered again forever.
+      const before = seat
+      if (!d.named && !d.forSeat && takeAs && takeAs !== seat) seat = takeAs
+      const seatMates = seat === before ? mates : [before, ...mates.filter((s) => s !== seat)]
+      if (seatMates.length > 0) {
+        // Skipped only when the lead is NOT one of this window's own seats.
+        if (!d.named && !takeAs) {
           logRoute(type, { channelId: d.channelId, agentId: seat.agentId },
             `skip (same checkout: ${lead.name ?? lead.agentId} takes it)`)
           // Not "queued" on this seat's tile in the chat: the lead takes it (ADR-110).
           void sendReceipts(seat.agentId, [d.messageId], 'passed')
           return null
         }
-        d.checkoutMates = mates
+        d.checkoutMates = seatMates
         d.checkoutLead = !d.named
       }
     }
