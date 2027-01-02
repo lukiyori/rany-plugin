@@ -3,7 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   CONDUCTOR_MAX_DEFAULT, LEDGER_KEEP, addLedgerLine, canAddSeat, conductorSummary, conductorWake, isConductor,
-  normalizeState, seatOfWorktree, seatsToReleaseOnOff, sessionSeats, setConductor, setSubAgent, subAgentName, subAgentRules, worktreePath,
+  normalizeState, seatOfWorktree, seatsToReleaseOnOff, sessionSeats, setConductor, setSubAgent, subAgentFor, subAgentName, subAgentRules, worktreePath,
 } from './seat-conductor.mjs'
 
 const seat = (sid, channelId, name, ts) => ({ dir: '/r', agent: 'claude', sessionId: sid, ts, room: { channelId, name } })
@@ -98,4 +98,29 @@ test('a tool call belongs to the seat whose checkout it runs in', () => {
   assert.equal(seatOfWorktree('/w/.rany-wt/1', 'cd /w/.rany-wt/2'), '1', 'the cwd wins over the command')
   assert.equal(seatOfWorktree('/w/Rany', 'git push'), null)
   assert.equal(seatOfWorktree('/w/.rany-wtx/9', ''), null)
+})
+
+test('a channel that becomes a work room keeps the sub-agent that answered there', () => {
+  const s = setSubAgent(setSubAgent({}, 'a', '7', 'agent-room'), 'a', '7@200', 'agent-200')
+  assert.equal(isConductor(s, 'a'), false, 'keeping a sub-agent does not turn conductor mode on')
+  assert.equal(subAgentFor(s, 'a', '9', { roomChannelId: '200' }), 'agent-200', 'the new seat in that channel')
+  assert.equal(subAgentFor(s, 'a', '9', { roomChannelId: '201' }), null)
+  assert.equal(subAgentFor(s, 'a', '7', { roomChannelId: '100' }), 'agent-room')
+  const on = setConductor(s, 'a', true)
+  assert.equal(isConductor(on, 'a'), true)
+  assert.equal(on.sessions.a.agents['7@200'], 'agent-200', 'turning conductor mode on keeps them')
+})
+
+test('a card decision names the other sub-agents of the seat that may have asked', () => {
+  const text = conductorWake({ seatId: '7', seatName: 'S', channelId: '100', agentRef: 'x', listen: '/l', event: 'EV',
+    others: [{ key: '7@200', ref: 'agent-200' }] })
+  assert.match(text, /filed it[^]*7@200 = agent-200/)
+})
+
+test('a one-seat session works its own room in the repository itself, a server channel in its own checkout', () => {
+  const base = { seatId: '7', channelId: '100', worktree: '/w/.rany-wt/7', repoDir: '/w/Rany', single: true }
+  assert.match(subAgentRules(base), /Work in \/w\/Rany\./)
+  assert.doesNotMatch(subAgentRules(base), /worktree add/)
+  assert.match(subAgentRules({ ...base, mentionChannelId: '200' }), /worktree add/)
+  assert.equal(seatOfWorktree('/w/.rany-wt/7-200/src'), '7', 'its approvals are still the seat\'s')
 })

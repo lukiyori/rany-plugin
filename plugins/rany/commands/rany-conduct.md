@@ -32,4 +32,7 @@ Every room wake now starts with `RANY CONDUCTOR` and says which room it is for. 
    room, `SendMessage` that room's sub-agent; never post for it yourself.
 4. Tell the owner in this terminal one line per room, from the ledger.
 
+A mention in a server channel or thread is a place of its own: its wake names it `<seatId>@<channelId>`, and `--brief`,
+`--conduct-agent` and `--ledger` take that form. A session with one seat gets the same wakes without being a conductor.
+
 Each sub-agent works in its own git worktree (`<repo>/../.rany-wt/<seatId>`) and asks for approvals in its own room.

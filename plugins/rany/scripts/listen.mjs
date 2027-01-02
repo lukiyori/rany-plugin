@@ -29,7 +29,8 @@ import { request as httpsRequest } from 'node:https'
 import { roomRoutingContextLines } from './room-routing-context.mjs'
 import { sessionAnnouncement } from './seat-session.mjs'
 import { CONDUCTOR_MAX_DEFAULT, addLedgerLine, canAddSeat, conductorSummary, conductorWake, isConductor,
-  normalizeState, seatOfWorktree, seatsToReleaseOnOff, sessionSeats, setConductor, setSubAgent, subAgentRules, worktreePath } from './seat-conductor.mjs'
+  normalizeState, parsePlace, seatOfWorktree, seatsToReleaseOnOff, sessionSeats, setConductor, setSubAgent, subAgentFor,
+  subAgentRules, worktreePath } from './seat-conductor.mjs'
 import { inviteCodeIn, inviteCodeToJoin } from './prompt-invite.mjs'
 import { joinRoomRefusal } from './join-guard.mjs'
 import { seatTitleOf, titleSequence } from './seat-title.mjs'
@@ -1847,37 +1848,38 @@ if (conductAt !== -1) {
 /** `--conduct-agent <agentId> [ref]`: the conductor remembers which sub-agent works a seat (no ref = forget). */
 const conductAgentAt = process.argv.indexOf('--conduct-agent')
 if (conductAgentAt !== -1) {
-  const seatId = String(process.argv[conductAgentAt + 1] ?? '').trim()
+  const place = parsePlace(process.argv[conductAgentAt + 1])
   const ref = String(process.argv[conductAgentAt + 2] ?? '').trim() || null
-  if (!/^[0-9]+$/.test(seatId) || !sessionId || !conducting()) {
-    process.stdout.write('RANY: --conduct-agent <agentId> <sub-agent id> — in a conductor session only (/rany-conduct on).\n')
+  if (!place || !sessionId || !sessionSeats(loadBindings(), sessionId).some((s) => s.id === place.seatId)) {
+    process.stdout.write('RANY: --conduct-agent <agentId>[@<channelId>] <sub-agent id> — for a seat this session holds.\n')
     process.exit(QUIET)
   }
-  saveConductor(setSubAgent(loadConductor(), sessionId, seatId, ref))
-  process.stdout.write(`RANY: seat ${seatId} → ${ref ? `sub-agent ${ref}` : 'no sub-agent (the next wake starts one)'}.\n`)
+  saveConductor(setSubAgent(loadConductor(), sessionId, place.key, ref))
+  process.stdout.write(`RANY: seat ${place.key} → ${ref ? `sub-agent ${ref}` : 'no sub-agent (the next wake starts one)'}.\n`)
   process.exit(QUIET)
 }
 
 /** `--ledger <agentId> "<line>"`: the conductor keeps a room sub-agent's report — its whole memory of that room. */
 const ledgerAt = process.argv.indexOf('--ledger')
 if (ledgerAt !== -1) {
-  const seatId = String(process.argv[ledgerAt + 1] ?? '').trim()
+  const place = parsePlace(process.argv[ledgerAt + 1])
   const text = process.argv.slice(ledgerAt + 2).join(' ')
-  if (!/^[0-9]+$/.test(seatId) || !sessionId || !conducting()) {
-    process.stdout.write('RANY: --ledger <agentId> "<line>" — in a conductor session only (/rany-conduct on).\n')
+  if (!place || !sessionId || !sessionSeats(loadBindings(), sessionId).some((s) => s.id === place.seatId)) {
+    process.stdout.write('RANY: --ledger <agentId>[@<channelId>] "<line>" — for a seat this session holds.\n')
     process.exit(QUIET)
   }
-  saveConductor(addLedgerLine(loadConductor(), sessionId, seatId, redactSecrets(text)))
-  process.stdout.write(`RANY: ledger for seat ${seatId} updated.\n`)
+  saveConductor(addLedgerLine(loadConductor(), sessionId, place.key, redactSecrets(text)))
+  process.stdout.write(`RANY: ledger for seat ${place.key} updated.\n`)
   process.exit(QUIET)
 }
 
-/** `--brief <agentId>` (ADR-133): everything a room sub-agent starts with — the seat line, its identity, dossier and
+/** `--brief <agentId>[@<channelId>]` (ADR-133): everything a room sub-agent starts with — the seat line, its identity, dossier and
  *  journal, the repo rules, the room tools, and the conductor rules (own worktree, one seat, a ledger line). */
 const briefAt = process.argv.indexOf('--brief')
 if (briefAt !== -1) {
-  const seatId = String(process.argv[briefAt + 1] ?? '').trim()
-  const entry = /^[0-9]+$/.test(seatId) ? loadBindings()[seatId] : null
+  const place = parsePlace(process.argv[briefAt + 1])
+  const seatId = place?.seatId ?? ''
+  const entry = place ? loadBindings()[seatId] : null
   if (!entry || typeof entry !== 'object' || !entry.room || (sessionId && entry.sessionId !== sessionId)) {
     process.stdout.write(`RANY: --brief takes a seat id this session holds (${mySeatIds().join(', ') || 'none'}).\n`)
     process.exit(QUIET)
@@ -1893,7 +1895,8 @@ if (briefAt !== -1) {
     ...roomToolLines(channelId, seatId),
     // asPersona() reads the READY frame's name, which a one-shot command never has (and would hit its TDZ).
     'You act as your RANY persona: posts are attributed to it by themselves — never sign them or name the model underneath.',
-    subAgentRules({ seatId, channelId, worktree: worktreePath(repoDir, seatId, repoDir.includes('\\') ? '\\' : '/'), repoDir }),
+    subAgentRules({ seatId, channelId, mentionChannelId: place.channelId, single: !conducting(), repoDir,
+      worktree: worktreePath(repoDir, seatId, repoDir.includes('\\') ? '\\' : '/', place.channelId) }),
   ].join('\n') + '\n')
   process.exit(QUIET)
 }
@@ -3408,11 +3411,19 @@ async function classify(type, d) {
         || d.change === 'knowledge_set')
       && String(d.agentId ?? '') === String(seat.agentId))
     const prompt = roomPrompt(type, d, seat)
-    // A conductor (ADR-133) does not work the room itself: the wake says which sub-agent takes it.
-    if (conducting()) {
-      const agentRef = loadConductor().sessions[sessionId]?.agents?.[String(seat.agentId)] ?? null
-      return conductorWake({ seatId: String(seat.agentId), seatName: seat.name ?? String(seat.agentId),
-        channelId: d.channelId, agentRef, listen: listenPath(), event: prompt })
+    // The room is not worked in the main thread: the wake says which background sub-agent takes it, one per room and
+    // one per server channel or thread the seat was mentioned in (owner, 2027-01-02: a question must not block the
+    // terminal). `wake.background: false` in rany.json keeps the old way for a one-seat session.
+    if (conducting() || config.wake.background !== false) {
+      const state = loadConductor()
+      const seatId = String(seat.agentId)
+      const mentionChannelId = d.serverMention?.channelId ? String(d.serverMention.channelId) : null
+      const decided = type === 'PERSONA_ROOM_DECISION' || type === 'PERSONA_ROOM_ANSWER'
+      const others = !decided ? [] : Object.entries(state.sessions[sessionId]?.agents ?? {})
+        .filter(([key]) => key.startsWith(`${seatId}@`)).map(([key, ref]) => ({ key, ref }))
+      return conductorWake({ seatId, seatName: seat.name ?? seatId, channelId: d.channelId, mentionChannelId,
+        agentRef: subAgentFor(state, sessionId, seatId, { channelId: mentionChannelId, roomChannelId: String(d.channelId) }),
+        listen: listenPath(), event: prompt, single: !conducting(), others })
     }
     return prompt
   }
