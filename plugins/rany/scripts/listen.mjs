@@ -1410,9 +1410,14 @@ function sayOnce(key, text) {
 }
 
 function loadConfig() {
-  let file = {}
-  const path = join(stateDir, 'rany.json')
-  try { if (existsSync(path)) file = JSON.parse(readFileSync(path, 'utf8')) } catch { /* malformed → env only */ }
+  const readConfig = (path) => {
+    try { return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) ?? {} : {} } catch { return {} /* malformed → env only */ }
+  }
+  // Only hooks get CLAUDE_PLUGIN_DATA. A command run from the shell (--join, --rejoin) reads the same file where
+  // Claude Code keeps it, as git.mjs does: it used to look in the temp folder, miss the owner's settings and
+  // refuse a conductor's seventh seat although its limit was raised (2027-01-02).
+  const file = readConfig(join(process.env.CLAUDE_PLUGIN_DATA
+    || join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'plugins', 'data', 'rany-rany-plugins'), 'rany.json'))
 
   const apiUrl = (process.env.RANY_API_URL || file.apiUrl || 'https://www.rany.work/api').replace(/\/+$/, '')
   // Trimmed, and stripped of quotes someone wrapped around it: `setx NAME '"rany_persona_…"'` stores
@@ -1453,7 +1458,9 @@ function loadConfig() {
     seats: {
       autoReattach: envFlag(process.env.RANY_AUTO_REATTACH) ?? file.seats?.autoReattach ?? false,
       // ADR-133: how many seats one conductor session may hold.
-      conductorMax: Number(file.seats?.conductorMax) || undefined,
+      // Also read from ~/.rany-plugin/rany.json, the file the refusal tells the owner to edit.
+      conductorMax: Number(file.seats?.conductorMax)
+        || Number(readConfig(join(homedir(), '.rany-plugin', 'rany.json')).seats?.conductorMax) || undefined,
     },
     // The built-in "standard command" floor card (git, rm -rf, a DB drop, …) is the terminal's own permission
     // prompt moved into the room. In Claude's "auto mode" (`bypassPermissions`) the owner has opted out of
