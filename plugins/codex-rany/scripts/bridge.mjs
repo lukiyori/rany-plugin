@@ -32,6 +32,7 @@ import { statusLines } from './bridge-status.mjs'
 import { redactSecrets as redactShapes, secretValuesFromEnv } from './redact.mjs'
 import { knowledgeEntry, knowledgeBlock } from './seat-knowledge.mjs'
 import { joinRoomRefusal } from './join-guard.mjs'
+import { codexAncestor, listProcesses, processAlive, sessionOpen } from './codex-process.mjs'
 // Known-value masking: also mask the actual secret values this machine holds (see rany/listen.mjs for the why).
 const ENV_SECRETS = secretValuesFromEnv(process.env)
 const redactSecrets = (t) => redactShapes(t, { values: ENV_SECRETS })
@@ -80,7 +81,8 @@ function writeState(patch) {
  *  thread that bound the card's BOARD; the handoff names the seat and always arrives first. */
 const taskSeatsFile = join(HOME, 'task-seats.json')
 
-/** A session whose last turn is older than this is treated as gone: its heartbeat stops counting
+/** A session whose last turn is older than this, and whose Codex process is gone or unknown (codex-process.mjs), is
+ *  treated as gone: its heartbeat stops counting
  *  toward "a runtime is handling this board" (ADR-033) and it is no longer a wake target. Wide
  *  enough that a long turn — or a coffee — does not drop a session that is plainly still open. */
 const SESSION_STALE_MS = 20 * 60_000
@@ -563,11 +565,21 @@ function logRoute(type, ids, decision) {
 const sessionFile = (cwd, threadId) =>
   join(sessionsDir, `${projectKeyOf(cwd)}${threadId ? `-${threadId}` : ''}.json`)
 
-function noteSession(cwd, threadId) {
+/** The Codex process of this thread: the remembered one while it runs, else looked up once from a hook's own parents
+ *  (`fromHook`; the daemon has none). 0 = looked up and not found, so the next turns do not pay for it again. */
+function sessionPid(cwd, threadId, fromHook) {
+  let known
+  try { known = JSON.parse(readFileSync(sessionFile(cwd, threadId), 'utf8')).pid } catch { /* first hook of the thread */ }
+  if (known === 0 || (known > 0 && processAlive(known))) return known
+  return fromHook ? codexAncestor(listProcesses(), process.ppid) ?? 0 : undefined
+}
+
+function noteSession(cwd, threadId, { fromHook = false } = {}) {
   try {
     mkdirSync(sessionsDir, { recursive: true })
+    const pid = threadId ? sessionPid(cwd, threadId, fromHook) : undefined
     writeFileSync(sessionFile(cwd, threadId),
-      JSON.stringify({ dir: cwd, ts: Date.now(), ...(threadId ? { threadId } : {}) }))
+      JSON.stringify({ dir: cwd, ts: Date.now(), ...(threadId ? { threadId } : {}), ...(pid === undefined ? {} : { pid }) }))
   } catch { /* unwritable state dir: the daemon falls back to thread recency */ }
 }
 
@@ -600,7 +612,7 @@ function liveSessions() {
   for (const n of names) {
     try {
       const row = JSON.parse(readFileSync(join(sessionsDir, n), 'utf8'))
-      if (row?.dir && Date.now() - (row.ts ?? 0) < SESSION_STALE_MS) out.push(row)
+      if (row?.dir && sessionOpen(row, SESSION_STALE_MS)) out.push(row)
       else rmSync(join(sessionsDir, n), { force: true })
     } catch { /* unreadable: ignore it rather than drop every other session */ }
   }
@@ -1222,7 +1234,7 @@ if (has('--ensure') || has('--ping') || has('--beat')) {
   const hook = await hookInput()
   const hookDir = typeof hook.cwd === 'string' && hook.cwd ? hook.cwd : process.cwd()
   const hookThread = typeof hook.session_id === 'string' && hook.session_id ? hook.session_id : undefined
-  noteSession(hookDir, hookThread)
+  noteSession(hookDir, hookThread, { fromHook: true })
   // A resumed thread must say it is back NOW, not at the daemon's next sweep five minutes later: the
   // owner is looking at the tile while they wait for an answer. Posts nothing when the room already
   // knows (the seat's remembered session carries no `closedAt`), so this costs an ordinary turn nothing.
@@ -1847,6 +1859,7 @@ async function route(type, d) {
         ?? (s.boardId ? ownerOf(claimedBy(String(s.boardId))) : null)) : null }))
       .filter((x) => x.owner)
     const pick = bound.find((x) => String(x.s.agentId) === String(d.agentId ?? '')) ?? bound[0]
+      ?? (type === 'PERSONA_ROOM_MESSAGE' && d.serverMention ? await closedSeat(seats, d) : null)
     if (!pick) {
       logRoute(type, { channelId: d.channelId }, 'skip (no seat bound here)')
       return null
@@ -1876,7 +1889,9 @@ async function route(type, d) {
     await ensureSeatIdentity(pick.s.agentId,
       type === 'PERSONA_ROOM_UPDATED' && (d.change === 'identity_set' || d.change === 'approval_set' || d.change === 'knowledge_set')
         && String(d.agentId ?? '') === String(pick.s.agentId))
-    return { dir: pick.owner.dir, threadId: pick.owner.threadId, text: roomPrompt(type, d, pick.s) }
+    return { dir: pick.owner.dir, threadId: pick.owner.threadId, text: roomPrompt(type, d, pick.s),
+      mention: type === 'PERSONA_ROOM_MESSAGE' && d.serverMention && d.messageId
+        ? { agentId: String(pick.s.agentId), messageId: String(d.messageId) } : null }
   }
 
   if (type === 'PERSONA_ASK') {
@@ -2229,12 +2244,55 @@ function roomPrompt(type, d, seat) {
   return [`RANY: work room ${d.channelId} — ${what}.`, ``, who, ...next, ...tools, ``, asPersona()].join('\n')
 }
 
-async function deliver(type, ids, { dir, threadId, text }) {
+/** Tell the room a mention was taken. False when somebody else took it first (or the server could not be reached). */
+const takeMention = async (agentId, messageId) =>
+  Number((await postJson(`/personas/@self/rooms/${agentId}/receipts`, { messageIds: [messageId], state: 'taken' }, 5000))?.body?.updated) > 0
+
+/** How long a seat's open terminal, here or on another machine, has to take a mention before a closed one gets it. */
+const CLOSED_SEAT_WAIT_MS = Number(process.env.RANY_CLOSED_SEAT_WAIT_MS) || 8000
+
+/**
+ * A server agent mentioned while its terminal is closed (ROOM-84; owner, 2027-01-02: a server agent is never "closed").
+ * Closing the thread dropped its binding, so the seat is looked up in the seat history and the mention goes to the
+ * thread it was last worked in: `codex queue` keeps it there until the thread is resumed.
+ */
+async function closedSeat(seats, d) {
+  for (const s of seats) {
+    const seat = s ? rememberedSeat(s.agentId) : null
+    const threadId = seat?.h.sessions?.[0]?.id
+    if (!threadId) continue
+    await new Promise((ok) => setTimeout(ok, CLOSED_SEAT_WAIT_MS))
+    if (!(await takeMention(String(s.agentId), String(d.messageId)))) return null
+    return { s, owner: { dir: seat.dir, threadId: String(threadId) } }
+  }
+  return null
+}
+
+let caughtUp = false
+/** Mentions of server agents that arrived while this daemon was not running: once, when it first connects. */
+async function catchUpMentions() {
+  if (caughtUp || config.wake.rooms === false) return
+  caughtUp = true
+  const seats = new Set(Object.values(loadSeatHistory()).flatMap((repo) => Object.entries(repo ?? {})
+    .filter(([, h]) => h?.agent === 'codex').map(([id]) => id)))
+  for (const agentId of seats) {
+    const held = (await postJson(`/personas/@self/rooms/${agentId}/inbox`, {}, 5000))?.body?.messages
+    for (const m of Array.isArray(held) ? held : []) {
+      const d = { ...(m?.payload ?? {}), messageId: m?.payload?.messageId ?? m?.messageId }
+      if (!d.serverMention) continue // a room message: queued when it came, as before
+      const target = await route('PERSONA_ROOM_MESSAGE', d)
+      if (target) await deliver('PERSONA_ROOM_MESSAGE', { guildId: d.guildId, channelId: d.channelId }, target)
+    }
+  }
+}
+
+async function deliver(type, ids, { dir, threadId, text, mention = null }) {
   // Session-scoped: a binding names the exact thread, so queue straight to it — `codex queue` holds
   // the message for a thread that is momentarily closed, which is the point (the task waits). Legacy
   // directory bindings still resolve a thread by recency.
   if (threadId) {
-    const ok = await queueMessage(threadId, text)
+    const ok = await queueMessage(threadId, text) || (mention && await queueMessage(threadId, text))
+    if (ok && mention) await takeMention(mention.agentId, mention.messageId)
     logRoute(type, ids, ok ? `queued -> ${threadId} (bound) @ ${dir}` : `queue FAILED -> ${threadId} @ ${dir}`)
     return
   }
@@ -2300,6 +2358,7 @@ function connect() {
       personaName = String(frame.d?.persona?.displayName ?? '').trim() || null
       logRoute('DAEMON', { pid: process.pid, dial: dials }, `ready as ${personaName ?? personaUserId ?? '?'} after ${Math.round((Date.now() - dialedAt) / 1000)}s`)
       writeState({ ready: true, socketOpen: true, readyAt: new Date().toISOString(), persona: personaName, error: null })
+      void catchUpMentions()
       return
     }
     if (!personaUserId) return
