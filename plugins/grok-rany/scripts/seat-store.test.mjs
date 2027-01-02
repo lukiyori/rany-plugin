@@ -207,7 +207,7 @@ function machine() {
     readBindings: () => JSON.parse(readFileSync(join(rany, 'bindings.json'), 'utf8')).boards,
     history: (seats) => writeFileSync(join(rany, 'seat-history.json'), JSON.stringify({ repos: { [norm(dir)]: seats } })),
     readHistory: () => JSON.parse(readFileSync(join(rany, 'seat-history.json'), 'utf8')).repos,
-    openSession: (sid) => writeFileSync(join(rany, `${AGENT}-sessions`, `${sid}.json`), JSON.stringify({ dir, sessionId: sid, ts: Date.now() })),
+    openSession: (sid, agoMs = 0) => writeFileSync(join(rany, `${AGENT}-sessions`, `${sid}.json`), JSON.stringify({ dir, sessionId: sid, ts: Date.now() - agoMs })),
     log: () => { try { return readFileSync(join(rany, 'routing.log'), 'utf8') } catch { return '' } },
     done: () => { try { rmSync(home, { recursive: true, force: true }) } catch { /* held */ } },
   }
@@ -275,6 +275,62 @@ describe(`${AGENT} bridge: a room message reaches every session it names, and on
       const d = await daemon(m, [message(['100', '300'], { named: false })])
       assert.equal(d.length, 1); assert.match(d[0], /^skip \(same checkout/)
     } finally { m.done() }
+  })
+})
+
+// Audit round 2 (2027-01-02): what the first fixes got wrong.
+describe(`${AGENT} bridge: idle windows, two seats of one session, a seat that moved here`, { concurrency: 3 }, () => {
+  it('two windows idle for 25 minutes, everyone-message → exactly one answers (the lowest seat)', async () => {
+    const m = machine()
+    try {
+      m.bindings({ 200: mine(m.dir, 's-a'), 300: mine(m.dir, 's-b') }); m.openSession('s-a', 25 * 60_000); m.openSession('s-b', 25 * 60_000)
+      const d = await daemon(m, [message(['200', '300'], { named: false })], { want: 2 })
+      const dropped = d.filter((x) => !x.startsWith('skip'))
+      assert.equal(dropped.length, 1, d.join('\n')); assert.match(dropped[0], /s-a/)
+    } finally { m.done() }
+  })
+  it('an idle window of this runtime with the lower seat still leads over a live Claude mate (Claude agrees)', async () => {
+    const m = machine()
+    try {
+      m.bindings({ 100: mine(m.dir, 's-a'), 300: { dir: m.dir, agent: 'claude', sessionId: 'c1', room: { channelId: CH } } }); m.openSession('s-a', 25 * 60_000)
+      const d = await daemon(m, [message(['100', '300'], { named: false })])
+      assert.equal(d.length, 1); assert.match(d[0], /s-a/); assert.doesNotMatch(d[0], /^skip/)
+    } finally { m.done() }
+  })
+  it('one session holding two seats of a checkout, first target not the lowest → answers once, as the lowest', async () => {
+    const m = machine()
+    try {
+      m.bindings({ 200: mine(m.dir, 's-a', 'B'), 100: mine(m.dir, 's-a', 'A') }); m.openSession('s-a')
+      const d = await daemon(m, [message(['200', '100'], { named: false })])
+      assert.equal(d.length, 1, d.join('\n')); assert.match(d[0], /s-a/); assert.doesNotMatch(d[0], /^skip/)
+    } finally { m.done() }
+  })
+  it('a Claude seat moved here with a wake link → seat history becomes this runtime\'s, and --rejoin takes it later', async () => {
+    const m = machine()
+    const server = createServer((req, res) => {
+      req.resume(); req.on('end', () => {
+        res.setHeader('content-type', 'application/json')
+        res.end(req.url.includes('/rooms/join') ? JSON.stringify({ agentId: '500', channelId: CH, guildId: '1', name: 'wise guy', woke: true })
+          : req.url.includes('/reattach') ? JSON.stringify({ agentId: '500', channelId: CH, guildId: '1', name: 'wise guy' }) : '{}')
+      })
+    })
+    await new Promise((ok) => server.listen(0, '127.0.0.1', ok))
+    const run = (args) => new Promise((ok) => {
+      const c = spawn(process.execPath, [bridge, ...args], { cwd: m.dir, env: env(m, server.address().port) })
+      let out = ''; c.stdout.on('data', (b) => { out += b }); c.on('close', () => ok(out))
+    })
+    try {
+      m.openSession('s-a'); m.bindings({})
+      m.history({ 500: { agent: 'claude', channelId: CH, name: 'wise guy', sessions: [{ id: 'c1' }] } })
+      await run(['--join', 'AbCdEfGh1234'])
+      const h = m.readHistory()[norm(m.dir)][500]
+      assert.equal(h.agent, AGENT); assert.equal(h.sessions[0].id, 's-a')
+      assert.equal(m.readBindings()[500][FIELD], 's-a')
+      m.bindings({}) // the window closed
+      const out = await run(['--rejoin', '500'])
+      assert.doesNotMatch(out, /belongs to a claude terminal/)
+      assert.equal(m.readBindings()[500]?.[FIELD], 's-a')
+    } finally { server.closeAllConnections(); server.close(); m.done() }
   })
 })
 

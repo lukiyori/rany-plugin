@@ -124,7 +124,10 @@ function ownerOf(entry) {
 /** Is the window behind seat `id`'s binding open (any runtime)? See seat-store.mjs. */
 const mateLiveHere = (id) => mateLiveOf(claimedBy(String(id)), {
   agent: AGENT, sessionField: 'geminiSessionId', home: homedir(), ranyHome: HOME,
-  ownLive: (sid) => liveSessions().some((row) => String(row.sessionId ?? '') === sid),
+  // This runtime's own windows count as open, as the Claude and Codex plugins count them: nothing here refreshes a
+  // session while it waits for the room, so a 20-minute stamp would call an idle window dead, and two runtimes that
+  // disagree on liveness elect two leads or none (plugin audit round 2, 2027-01-02).
+  ownLive: () => true,
 })
 
 function checkoutMates(seats, mySeatId, dir) {
@@ -174,7 +177,8 @@ function recordSeat(dir, agentId, seat, sid = null) {
   const seats = repos[norm(dir)] ?? {}
   const was = seats[String(agentId)]
   // Another runtime's record of this seat (and its conversations, which /rany-resume lists) is never written over.
-  if (was?.agent && was.agent !== AGENT) return
+  // …unless the seat moved here: this runtime holds its binding now (a wake link pasted into this window).
+  if (was?.agent && was.agent !== AGENT && !ownerOf(claimedBy(String(agentId)))) return
   seats[String(agentId)] = {
     channelId: String(seat.channelId), guildId: seat.guildId ? String(seat.guildId) : null,
     name: seat.name ?? null, agent: AGENT, dir, lastJoined: new Date().toISOString(),
@@ -1198,14 +1202,20 @@ async function route(type, d) {
         return out.length ? out : null
       }
     }
-    const pick = (d.forSeat ? bound.find((x) => String(x.s.agentId) === String(d.forSeat)) : null)
+    let pick = (d.forSeat ? bound.find((x) => String(x.s.agentId) === String(d.forSeat)) : null)
       ?? bound.find((x) => String(x.s.agentId) === String(d.agentId ?? '')) ?? bound[0]
     if (!pick) { logRoute(type, { channelId: d.channelId }, 'skip (no seat bound here)'); return null }
     if (type === 'PERSONA_ROOM_MESSAGE') {
       // Only a live window leads the checkout (seat-store.mjs mateLive): a crashed one would take it and nobody answer.
-      const mates = checkoutMates(seats, pick.s.agentId, pick.owner.dir).filter((s) => mateLiveHere(s.agentId))
+      let mates = checkoutMates(seats, pick.s.agentId, pick.owner.dir).filter((s) => mateLiveHere(s.agentId))
       if (mates.length > 0) {
         const lead = leadOf(pick.s, mates, mateLiveHere(pick.s.agentId)) ?? pick.s
+        // The lead is another seat of THIS session: it answers as that seat rather than nobody answering.
+        const leadOwner = ownerOf(claimedBy(String(lead.agentId)))
+        if (!d.named && String(lead.agentId) !== String(pick.s.agentId) && leadOwner?.sessionId === pick.owner.sessionId) {
+          pick = { s: lead, owner: leadOwner }
+          mates = checkoutMates(seats, lead.agentId, pick.owner.dir).filter((s) => mateLiveHere(s.agentId))
+        }
         if (!d.named && String(lead.agentId) !== String(pick.s.agentId)) {
           logRoute(type, { channelId: d.channelId, agentId: pick.s.agentId }, `skip (same checkout: ${lead.name ?? lead.agentId} takes it)`)
           return null
