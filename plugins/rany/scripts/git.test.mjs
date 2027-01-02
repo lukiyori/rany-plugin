@@ -15,6 +15,7 @@ const ORIGIN = 'https://git.example.com'
 const home = mkdtempSync(join(tmpdir(), 'rany-git-'))
 const gitconfig = join(home, 'gitconfig')
 let server, api, repos = [], mayAsk = false, asked = [], answers = {}
+let refused = false
 
 before(async () => {
   server = createServer((req, res) => {
@@ -23,6 +24,7 @@ before(async () => {
       asked.push([req.headers.authorization, req.url, text && JSON.parse(text)])
       const send = (status, body) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)) }
       if (req.url === '/git/agent') return send(200, { origin: ORIGIN, email: '7@users.noreply.rany.work', mayAsk, repos })
+      if (req.url === '/mcp') return send(200, { result: { isError: refused, content: [{ text: refused ? '{"error":"not_found"}' : '{"requestId":"9"}' }] } })
       return JSON.parse(text).path === 'acme/app.git'
         ? send(200, { origin: ORIGIN, username: 'rainman-ai', password: 'short-lived', expiresAt: '1900000000' }) : answers[JSON.parse(text).path]?.length > 1 ? send(...answers[JSON.parse(text).path].shift())
           : send(...(answers[JSON.parse(text).path]?.[0] ?? [403, { error: 'not_allowed' }]))
@@ -36,9 +38,9 @@ before(async () => {
 })
 after(() => { server.close(); rmSync(home, { recursive: true, force: true }) })
 
-function run(cmd, args, { input = '', agent = true } = {}) {
+function run(cmd, args, { input = '', agent = true, cwd } = {}) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(CLAUDE|CODEX|RANY_|GIT_)/i.test(k)))
-  const p = spawn(cmd, args, { env: { ...env, HOME: home, USERPROFILE: home, GIT_CONFIG_GLOBAL: gitconfig, GIT_CONFIG_NOSYSTEM: '1',
+  const p = spawn(cmd, args, { cwd, env: { ...env, HOME: home, USERPROFILE: home, GIT_CONFIG_GLOBAL: gitconfig, GIT_CONFIG_NOSYSTEM: '1',
     GIT_TERMINAL_PROMPT: '0', RANY_API_URL: api, RANY_PERSONA_TOKEN: 'rany_persona_t', RANY_GIT_WAIT: '1', ...(agent ? { CLAUDECODE: '1' } : {}) } })
   const out = { stdout: '', stderr: '' }
   p.stdout.on('data', (d) => { out.stdout += d }); p.stderr.on('data', (d) => { out.stderr += d }); p.stdin.end(input)
@@ -98,6 +100,22 @@ test('a person keeps their own account', async () => {
   const r = await fill('acme/app.git', false)
   assert.match(r.stdout, /username=person\r?\npassword=their-own/)
   assert.deepEqual(asked, [])
+})
+
+test('a session without the merge tool asks with the same words', async () => {
+  const dir = join(home, 'checkout')
+  await run('git', ['init', '-q', dir])
+  await run('git', ['-C', dir, 'remote', 'add', 'origin', `${ORIGIN}/acme/app.git`])
+  const merge = (...args) => run('node', [SCRIPT, ...args], { cwd: dir })
+  asked = []
+  const r = await merge('merge', '7', '11', '22')
+  assert.equal(r.code, 0)
+  assert.match(r.stdout, /"requestId":"9"/)
+  assert.deepEqual(asked[0][2].params, { name: 'merge_pull_request', arguments: { channelId: '11', agentId: '22', repository: 'acme/app', number: 7 } })
+  refused = true
+  const no = await merge('merge', '7', '11', '22')
+  assert.deepEqual([no.code, no.stdout], [1, 'Not asked: {"error":"not_found"}\n'])
+  assert.equal((await merge('merge', 'x')).code, 1)
 })
 
 test("somebody's own setting for the address is left alone", async () => {

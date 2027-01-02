@@ -5,23 +5,23 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/listen.mjs\"",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/run.mjs\" listen.mjs",
             "asyncRewake": true,
             "timeout": 604800
           },
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/listen.mjs\" --title",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/run.mjs\" listen.mjs --title",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/listen.mjs\" --rules-brief",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/run.mjs\" listen.mjs --rules-brief",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/git.mjs\" setup",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/run.mjs\" git.mjs setup",
             "timeout": 15
           }
         ]
@@ -32,7 +32,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/listen.mjs\" --prompt",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/run.mjs\" listen.mjs --prompt",
             "timeout": 15
           }
         ]
@@ -43,7 +43,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/listen.mjs\" --beat",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/run.mjs\" listen.mjs --beat",
             "async": true,
             "timeout": 15
           }
@@ -55,7 +55,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/listen.mjs\"",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/run.mjs\" listen.mjs",
             "asyncRewake": true,
             "timeout": 604800
           }
@@ -67,7 +67,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/listen.mjs\" --stop"
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/run.mjs\" listen.mjs --stop"
           }
         ]
       }
@@ -78,7 +78,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/listen.mjs\" --join-guard",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/run.mjs\" listen.mjs --join-guard",
             "timeout": 10
           }
         ]
@@ -88,7 +88,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/listen.mjs\" --ask-guard",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/run.mjs\" listen.mjs --ask-guard",
             "timeout": 10
           }
         ]
@@ -98,7 +98,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/listen.mjs\" --rules-guard",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/run.mjs\" listen.mjs --rules-guard",
             "timeout": 1800
           }
         ]
@@ -108,7 +108,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/listen.mjs\" --post-guard",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/run.mjs\" listen.mjs --post-guard",
             "timeout": 10
           }
         ]

@@ -200,6 +200,9 @@ on the day you added it. The one-line installer turns it on for you, through `ex
 `~/.claude/settings.json`. By hand, refresh first and update second:
 `claude plugin marketplace update rany-plugins`, then `claude plugin update rany@rany-plugins`.
 
+With auto-update on, an open session looks for a newer version at most once an hour and runs it from its next message on. You
+do not have to close the terminal. New slash commands still need `/reload-plugins` or a new session.
+
 From a RANY checkout you already have, which is what you want while changing the plugin itself —
 nothing is cloned or duplicated:
 

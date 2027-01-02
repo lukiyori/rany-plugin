@@ -53,6 +53,8 @@ import { knowledgeEntry, knowledgeBlock } from './seat-knowledge.mjs'
 import { commandIsOurs, commandTarget } from './statusline.mjs'
 import { transcriptModel } from './seat-model.mjs'
 import { gunzipSync, gzipSync } from 'node:zlib'
+import { fileURLToPath } from 'node:url'
+import { updateInBackground } from './self-update.mjs'
 import { BUNDLE_EXT, decodeBundle, encodeBundle, packSession, pickArchive, projectSlug, unpackSession } from './session-move.mjs'
 
 const WAKE = 2   // exit code asyncRewake watches for
@@ -399,9 +401,8 @@ function logRoute(type, ids, decision) {
 /**
  * This listener's own plugin version, stamped on every routed decision.
  *
- * Not decoration. Updating the plugin does NOT change a session that is already open: the hook spawns
- * the listener from a VERSIONED path, so a long-running session keeps whatever it loaded, forever, and
- * early versions had no routing at all — they woke every session for every task. Such a process is
+ * Not decoration. An open session moves to an updated plugin at its next turn (run.mjs, ROOM-101), but one opened
+ * before 0.76.0 keeps whatever it loaded, forever, and early versions had no routing at all — they woke every session for every task. Such a process is
  * invisible here (it predates this log), so the absence of a project from the log is itself the
  * signal: a wake that no line explains came from a stale listener, and only restarting that session
  * fixes it.
@@ -1694,6 +1695,12 @@ function markReminded(sid) {
   catch { /* unwritable: it reminds again next turn, which beats never */ }
 }
 
+// `--selfcheck`: a session opened with another version asks whether this one loads before it changes over (self-update.mjs).
+if (process.argv.includes('--selfcheck')) {
+  process.stdout.write('rany ok\n')
+  process.exit(0)
+}
+
 /** Read before the early-exit commands below, because `--bind` and `--stop` both talk to RANY now
  *  (they declare and withdraw this checkout's board claims). */
 const config = loadConfig()
@@ -2820,6 +2827,12 @@ if (sessionId && !alreadyReminded(sessionId)) {
 }
 
 if (!claimLock()) process.exit(QUIET)
+// A newer plugin version, when there is one, is fetched while this window is open; the next turn's hooks run it (ROOM-101).
+{
+  const root = dirname(dirname(fileURLToPath(import.meta.url)))
+  updateInBackground(root)
+  setInterval(() => updateInBackground(root), 3600_000).unref()
+}
 markActive() // this window just started or finished a turn — it is the one to wake for un-routable events
 noteOwner()  // which Claude Code process this window is, so a busy window is never mistaken for a closed one
 // So this conversation can be resumed later for the seats it holds (/rany-resume). A seat that learns this
