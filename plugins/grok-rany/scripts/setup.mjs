@@ -24,7 +24,7 @@ const RANY_HOME = join(homedir(), '.rany-plugin')
 const STABLE = join(RANY_HOME, 'grok')
 const GROK_HOME = process.env.GROK_HOME || join(homedir(), '.grok')
 const CONFIG = join(GROK_HOME, 'config.toml')
-const FILES = ['bridge.mjs', 'mcp-proxy.mjs', 'repo-rules.mjs', 'redact.mjs', 'seat-knowledge.mjs']
+const FILES = ['bridge.mjs', 'mcp-proxy.mjs', 'repo-rules.mjs', 'redact.mjs', 'seat-knowledge.mjs', 'seat-store.mjs', 'json-store.mjs']
 
 const argv = process.argv.slice(2)
 const flag = (n) => argv.includes(n)

@@ -103,7 +103,7 @@ if (major < 22) {
 
 // 1. stable copy
 mkdirSync(TARGET, { recursive: true })
-for (const f of ['bridge.mjs', 'mcp-proxy.mjs', 'repo-rules.mjs', 'redact.mjs', 'seat-knowledge.mjs'])
+for (const f of ['bridge.mjs', 'mcp-proxy.mjs', 'repo-rules.mjs', 'redact.mjs', 'seat-knowledge.mjs', 'seat-store.mjs', 'json-store.mjs'])
   copyFileSync(join(here, f), join(TARGET, f))
 copyFileSync(join(pluginRoot, 'version.json'), join(TARGET, 'version.json'))
 const version = JSON.parse(readText(join(pluginRoot, 'version.json'))).version

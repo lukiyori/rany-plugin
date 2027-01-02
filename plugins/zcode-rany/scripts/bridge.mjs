@@ -21,6 +21,7 @@
 // Zero dependencies. Node 22's global WebSocket is all this needs.
 
 import { readFileSync, writeFileSync, appendFileSync, unlinkSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, renameSync } from 'node:fs'
+import { trackedLoad, trackedSave, heldByOtherAgent, resumedBy, mateLive as mateLiveOf, leadOf } from './seat-store.mjs'
 import { basename, dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomBytes } from 'node:crypto'
@@ -98,13 +99,11 @@ const VERSION = (() => {
 const workDir = (hook) => process.cwd() || (typeof hook?.cwd === 'string' ? hook.cwd : '')
 const sessionOf = (hook) => (typeof hook?.session_id === 'string' && hook.session_id ? hook.session_id : null)
 
-function loadBindings() {
-  try { return JSON.parse(readFileSync(bindFile, 'utf8')).boards ?? {} } catch { return {} }
-}
-function saveBindings(boards) {
-  mkdirSync(HOME, { recursive: true })
-  writeFileSync(bindFile, JSON.stringify({ boards }, null, 2))
-}
+// seat-store.mjs: a save applies only this caller's own changes onto the file as it is now, under its lock — a map
+// loaded before a network call no longer puts back what another window changed, and a half-read file is never
+// saved over every other agent's seats.
+function loadBindings() { return trackedLoad(bindFile, 'boards') }
+function saveBindings(boards) { trackedSave(bindFile, 'boards', boards, 1) }
 const claimedBy = (id) => (id ? loadBindings()[String(id)] : undefined)
 
 /** A binding this plugin owns: `{ dir, agent:'zcode', zcodeSessionId, ts }`. Claude (`sessionId`), Codex
@@ -113,6 +112,12 @@ function ownerOf(entry) {
   if (!entry || typeof entry !== 'object' || entry.agent !== AGENT || !entry.zcodeSessionId) return null
   return { dir: entry.dir, sessionId: String(entry.zcodeSessionId) }
 }
+
+/** Is the window behind seat `id`'s binding open (any runtime)? See seat-store.mjs. */
+const mateLiveHere = (id) => mateLiveOf(claimedBy(String(id)), {
+  agent: AGENT, sessionField: 'zcodeSessionId', home: homedir(), ranyHome: HOME,
+  ownLive: (sid) => liveSessions().some((row) => String(row.sessionId ?? '') === sid),
+})
 
 function checkoutMates(seats, mySeatId, dir) {
   const dirOf = (e) => (typeof e === 'string' ? e : e?.dir)
@@ -132,9 +137,7 @@ function dropSessionBindings(sessionId) {
 // ---- durable per-repository history (shared files with the other plugins) ----------------------
 
 const historyFile = join(HOME, 'board-history.json')
-function loadHistory() {
-  try { return JSON.parse(readFileSync(historyFile, 'utf8')).repos ?? {} } catch { return {} }
-}
+function loadHistory() { return trackedLoad(historyFile, 'repos') }
 function recordHistory(dir, boardId, info) {
   const repos = loadHistory()
   const key = norm(dir)
@@ -144,8 +147,7 @@ function recordHistory(dir, boardId, info) {
     guildId: info?.guildId ?? null, dir, lastBound: new Date().toISOString(),
   }
   repos[key] = boards
-  try { mkdirSync(HOME, { recursive: true }); writeFileSync(historyFile, JSON.stringify({ repos }, null, 2)) }
-  catch { /* best effort */ }
+  try { trackedSave(historyFile, 'repos', repos, 2) } catch { /* best effort */ }
 }
 const historyForRepo = (dir) => Object.entries(loadHistory()[norm(dir)] ?? {})
 function boardLabel(boardId, h) {
@@ -155,17 +157,16 @@ function boardLabel(boardId, h) {
 }
 
 const seatHistoryFile = join(HOME, 'seat-history.json')
-function loadSeatHistory() {
-  try { return JSON.parse(readFileSync(seatHistoryFile, 'utf8')).repos ?? {} } catch { return {} }
-}
+function loadSeatHistory() { return trackedLoad(seatHistoryFile, 'repos') }
 function saveSeatHistory(repos) {
-  try { mkdirSync(HOME, { recursive: true }); writeFileSync(seatHistoryFile, JSON.stringify({ repos }, null, 2)) }
-  catch { /* best effort */ }
+  try { trackedSave(seatHistoryFile, 'repos', repos, 2) } catch { /* best effort */ }
 }
 function recordSeat(dir, agentId, seat, sid = null) {
   const repos = loadSeatHistory()
   const seats = repos[norm(dir)] ?? {}
   const was = seats[String(agentId)]
+  // Another runtime's record of this seat (and its conversations, which /rany-resume lists) is never written over.
+  if (was?.agent && was.agent !== AGENT) return
   seats[String(agentId)] = {
     channelId: String(seat.channelId), guildId: seat.guildId ? String(seat.guildId) : null,
     name: seat.name ?? null, agent: AGENT, dir, lastJoined: new Date().toISOString(),
@@ -662,7 +663,10 @@ const REATTACH_REFUSALS = {
 }
 
 function heldByAnotherLiveSession(id, sessionId) {
-  const o = ownerOf(claimedBy(id))
+  const e = claimedBy(id)
+  // A Claude window's or a Codex thread's seat is never this plugin's to take back, live or not.
+  if (heldByOtherAgent(e, AGENT)) return true
+  const o = ownerOf(e)
   if (!o || o.sessionId === String(sessionId)) return false
   return liveSessions().some((row) => row.sessionId === o.sessionId)
 }
@@ -704,7 +708,7 @@ async function reattachRememberedSeats({ dir, sessionId, deliberate = false }) {
     }
     // The conversation this seat was LAST worked in, resumed: that is the deliberate act, no rejoin needed (the
     // owner, 2026-12-28: "claude resume xxx yapınca açıldığında rejoin'de olmalı otomatik … codex vs hepsi için geçerli").
-    const resumed = Array.isArray(h?.sessions) && String(h.sessions[0]?.id ?? '') === String(sessionId)
+    const resumed = resumedBy(h, sessionId) // never a seat this conversation moved away from (releasedAt)
     if (!deliberate && !config.seats.autoReattach && !resumed) { offer.push([id, h]); continue }
     lines.push(await reattachSeat({ agentId: id, h, dir, sessionId }))
   }
@@ -778,6 +782,10 @@ if (has('--rejoin')) {
   if (raw && !/^[0-9]+$/.test(raw)) { out('RANY: --rejoin takes a seat id, or no argument for every seat this repo held'); process.exit(0) }
   if (raw) {
     const h = seatsForRepo(dir).find(([id]) => id === raw)?.[1]
+    // Another runtime's seat (seat-history names its agent), or one another open window holds: not taken.
+    const other = Object.values(loadSeatHistory()).map((seats) => seats?.[raw]).find((x) => x?.agent && x.agent !== AGENT)
+    if (other) { out(`RANY: seat ${raw} belongs to a ${other.agent} terminal, not to Z Code — it was not taken.`); process.exit(0) }
+    if (heldByAnotherLiveSession(raw, sessionId)) { out(`RANY: seat ${raw} is held by another open window — it was not taken.`); process.exit(0) }
     out(await reattachSeat({ agentId: raw, h, dir, sessionId }))
   } else {
     // Someone typed the command: take them, whatever `seats.autoReattach` says.
@@ -1162,12 +1170,25 @@ async function route(type, d) {
     const bound = seats
       .map((s) => ({ s, owner: s ? (ownerOf(claimedBy(String(s.agentId))) ?? (s.boardId ? ownerOf(claimedBy(String(s.boardId))) : null)) : null }))
       .filter((x) => x.owner)
-    const pick = bound.find((x) => String(x.s.agentId) === String(d.agentId ?? '')) ?? bound[0]
+    // A message naming seats of several sessions on this machine wakes each session for its own seat: taking only the
+    // first left the other seat's window deaf (plugin audit, 2027-01-02).
+    if (type === 'PERSONA_ROOM_MESSAGE' && !d.forSeat) {
+      const bySession = new Map()
+      for (const x of bound) if (!bySession.has(x.owner.sessionId)) bySession.set(x.owner.sessionId, x)
+      if (bySession.size > 1) {
+        const out = []
+        for (const x of bySession.values()) { const t = await route(type, { ...d, forSeat: String(x.s.agentId) }); if (t) out.push(t) }
+        return out.length ? out : null
+      }
+    }
+    const pick = (d.forSeat ? bound.find((x) => String(x.s.agentId) === String(d.forSeat)) : null)
+      ?? bound.find((x) => String(x.s.agentId) === String(d.agentId ?? '')) ?? bound[0]
     if (!pick) { logRoute(type, { channelId: d.channelId }, 'skip (no seat bound here)'); return null }
     if (type === 'PERSONA_ROOM_MESSAGE') {
-      const mates = checkoutMates(seats, pick.s.agentId, pick.owner.dir)
+      // Only a live window leads the checkout (seat-store.mjs mateLive): a crashed one would take it and nobody answer.
+      const mates = checkoutMates(seats, pick.s.agentId, pick.owner.dir).filter((s) => mateLiveHere(s.agentId))
       if (mates.length > 0) {
-        const lead = [pick.s, ...mates].sort((a, b) => (BigInt(a.agentId) < BigInt(b.agentId) ? -1 : 1))[0]
+        const lead = leadOf(pick.s, mates, mateLiveHere(pick.s.agentId)) ?? pick.s
         if (!d.named && String(lead.agentId) !== String(pick.s.agentId)) {
           logRoute(type, { channelId: d.channelId, agentId: pick.s.agentId }, `skip (same checkout: ${lead.name ?? lead.agentId} takes it)`)
           return null
@@ -1451,7 +1472,7 @@ function connect() {
     if (!personaUserId) return
     const d = frame.d ?? {}
     const target = await route(frame.t, d)
-    if (target) deliver(frame.t, { boardId: d.boardId, guildId: d.guildId, channelId: d.channelId }, target)
+    for (const t of [target].flat().filter(Boolean)) deliver(frame.t, { boardId: d.boardId, guildId: d.guildId, channelId: d.channelId }, t)
   })
   socket.addEventListener('close', () => { if (heartbeat) clearInterval(heartbeat); setTimeout(connect, 3000) })
   socket.addEventListener('error', () => { /* 'close' follows and owns the retry */ })
